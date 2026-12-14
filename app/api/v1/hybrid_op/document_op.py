@@ -172,9 +172,9 @@ async def excel_upload(
         raise HTTPException(status_code=500, detail=f"Failed to read file: {str(e)}")
 
     # 3. 初始化任务元数据
-    file_id = generate_file_id()  # 调用 utils
+    file_id = generate_file_id()
     real_filename = os.path.basename(file.filename)
-    tag_list = parse_tags_string(tags)  # 调用 utils
+    tag_list = parse_tags_string(tags)
 
     upload_tasks[file_id] = {
         "status": UploadStatusEnum.PENDING,
@@ -272,7 +272,6 @@ async def search_files_by_filename(
 
     try:
         # 调用 Service 层方法查找文件
-        # 修改点：传入 filename_query，Service 层内部处理模糊匹配逻辑
         matched_files = await service.search_files_in_minio(
             filename_query=filename_query,
             bucket_name=bucket_name or settings.MINIO_BUCKET_NAME

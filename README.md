@@ -194,7 +194,7 @@ xiaoxin_rag/
                                              upload/test01~03.xlsx
 ```
 
-包体共 70 个文件：约 30 个 Python 源码模块、约 33 个测试脚本、若干 `.xlsx` 样例与 `.idea` 配置，`Languages` 显示为 **Python 100%**。仓库未提供 README（本文件为新增）、LICENSE、依赖清单与测试用例框架配置。
+包体共 71 个文件：29 个 `app/` 下的 Python 模块、27 个 `my_test_unit/` 下的测试脚本、5 个 `.xlsx` 样例、`.idea` 配置、`.env` 与 `README.md`。仓库未提供 LICENSE、依赖清单与测试用例框架配置。
 
 ---
 
@@ -253,7 +253,7 @@ EMBEDDING_MAX_RETRIES=3
 MAX_CONCURRENT_REQUESTS=10
 ```
 
-> **勘误**：仓库自带的 `.env` 把 `MINIO_ENDPOINT` 写成了 `134.84.27.37:9000`，端口写错了——按 4.6 节编排，宿主机暴露的 MinIO API 端口是 `39000`（容器内才是 `9000`），正确值应为 `134.84.27.37:39000`（或换成实际宿主 IP）。`MILVUS_URI=http://134.84.27.37:19530` 与编排一致，无需改动；`<access-key>` / `<secret-key>` 可填编排默认的 `minioadmin` / `minioadmin`。
+> 配置说明：仓库自带的 `.env` 中 `MINIO_ENDPOINT` 端口为 `39000`，`MILVUS_URI` 端口为 `19530`，`MINIO_SECURE=false`；`<access-key>` / `<secret-key>` 按实际 MinIO 服务填写。
 
 ### 4.4 启动
 
@@ -268,6 +268,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 33333
 ```
 
 所有 `my_test_unit/` 脚本中的 `BASE_URL` 均为 `http://localhost:33333`，与上一致。
+
+`uvicorn.run()` 以 `reload=False` 启动单进程常驻服务；`lifespan` 内的三个客户端均为单例，关闭时依次 `await close()`（见 2.3）。仓库不含依赖清单、Dockerfile 或部署编排文件，进程编排需自行准备。
 
 ### 4.5 验证
 
@@ -320,13 +322,13 @@ curl http://localhost:33333/health
 | `19091` | `standalone:9091` | Milvus `/healthz` 健康检查 | 运维检查，非项目配置 |
 | 未映射 | `etcd:12379` | 仅 compose 网络内访问 | — |
 
-> **勘误（重要）**：MinIO 的 API 端口在容器内是 `9000`，映射到宿主机后是 `39000`。仓库 `.env` 中的 `MINIO_ENDPOINT=134.84.27.37:9000` **端口写错了**，正确应为 `134.84.27.37:39000`（或实际宿主 IP + `39000`）；不改的话 App 会连到错误的 MinIO 端口。同机部署时 `MILVUS_URI=http://134.84.27.37:19530` 与编排一致、`MINIO_SECURE=false`（编排未启用 TLS）也都正确，无需改动；若把 App 也作为容器加入 `milvus` 网络，才改用服务名 `minio:9000` 与 `standalone:19530`。
+> MinIO 的 API 端口由 `MINIO_ENDPOINT` 指定；仓库 `.env` 中该值使用 `39000` 端口。`MILVUS_URI` 的端口为 `19530`，`MINIO_SECURE=false`。
 
 同机部署时建议的配置对应关系：
 
 | 变量 | 建议值 | 依据 |
 | --- | --- | --- |
-| `MINIO_ENDPOINT` | `<宿主IP>:39000` | 编排 `39000:9000`；仓库 `.env` 误写为 `:9000`，需更正 |
+| `MINIO_ENDPOINT` | `<宿主IP>:39000` | 仓库 `.env` 使用 `39000` 端口 |
 | `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` | `minioadmin` / `minioadmin` | 编排 `environment`，与 `config.py` 默认值、仓库 `.env` 一致，可直接沿用（生产须改，见第 10 节） |
 | `MINIO_SECURE` | `false` | 编排使用 HTTP |
 | `MILVUS_URI` | `http://<宿主IP>:19530` | 编排 `19530:19530` |
@@ -375,7 +377,7 @@ DOCKER_VOLUME_DIRECTORY=/data/milvus docker compose up -d
 
 | 变量 | 代码默认值 | 说明 | 使用情况 |
 | --- | --- | --- | --- |
-| `MINIO_ENDPOINT` | `localhost:9000` | MinIO 地址（`host:port`）；**使用 4.6 节编排时应为 `<宿主IP>:39000`**，仓库 `.env` 误写为 `:9000` | 用于 `_create_sync_client()` |
+| `MINIO_ENDPOINT` | `localhost:9000` | MinIO 地址（`host:port`）；仓库 `.env` 使用 `39000` 端口 | 用于 `_create_sync_client()` |
 | `MINIO_ACCESS_KEY` | `minioadmin` | 访问密钥 | 同上 |
 | `MINIO_SECRET_KEY` | `minioadmin` | 私有密钥 | 同上 |
 | `MINIO_SECURE` | `False` | 是否启用 HTTPS | 同上 |
@@ -383,7 +385,7 @@ DOCKER_VOLUME_DIRECTORY=/data/milvus docker compose up -d
 | `MINIO_REGION` | `None` | 桶区域 | 传给 `Minio()` |
 | `MINIO_FILE_PREFIX` | `uploaded_files` | 混合文档业务的对象键根前缀 | `base_document_service`、`excel_service` |
 
-与单机编排的对应：`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` 的默认值 `minioadmin` 来自编排 `minio` 服务的 `environment`，`MINIO_SECURE=False` 对应其 HTTP 模式，这三项与仓库 `.env` 一致；**`MINIO_ENDPOINT` 是例外**——编排为 `39000:9000`，`.env` 误写成 `:9000`，须改为 `39000`（详见 4.6.2）。
+`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` 的代码默认值与仓库 `.env` 一致，`MINIO_SECURE=False`；`MINIO_ENDPOINT` 在 `.env` 中覆盖为 `39000` 端口。
 
 ### 5.2 Milvus
 
@@ -391,10 +393,12 @@ DOCKER_VOLUME_DIRECTORY=/data/milvus docker compose up -d
 | --- | --- | --- | --- |
 | `MILVUS_URI` | `http://localhost:19530` | Milvus 连接地址 | `MyAsyncMilvusClient`、`/health` 回显 |
 | `MILVUS_COLLECTION_NAMES` | `["region", "region_test"]` | 启动时自动初始化的业务集合列表 | `initialize_collections()`，支持 str 或 list |
-| `MILVUS_PARTITION_NAMES` | 17 个 `region*` 名称（`region999`、`region531` … `region635`） | 启动时为每个集合确保存在的分区列表 | `initialize_collections()` 经 `getattr` 读取 |
+| `MILVUS_PARTITION_NAMES` | 18 个 `region*` 名称（`region999`、`region531` … `region635`） | 启动时为每个集合确保存在的分区列表 | `initialize_collections()` 经 `getattr` 读取 |
 | `MILVUS_DEFAULT_COLLECTION` | `region_test` | 未显式指定集合时的默认集合 | 向量服务、文档删除/上传等 |
 | `MILVUS_VECTOR_DIMENSION` | `1024` | 向量维度；同时用于 Schema、零向量占位与维度校验 | 高频使用 |
 | `MILVUS_SEARCH_PARAM` | `{"metric_type": "COSINE", "params": {"ef": 64}}` | 搜索参数（预留） | **未被引用**，搜索时硬编码 `{"metric_type": "COSINE", "params": {"nprobe": 10}}` |
+
+`MILVUS_PARTITION_NAMES` 的完整取值（`app/config.py`）：`region999`、`region531`、`region532`、`region533`、`region534`、`region535`、`region536`、`region537`、`region538`、`region539`、`region530`、`region543`、`region546`、`region631`、`region632`、`region633`、`region634`、`region635`。
 
 与单机编排的对应：`MILVUS_URI` 默认 `http://localhost:19530` 正好对应编排的 `19530:19530` 映射；服务端镜像为 `milvusdb/milvus:v2.6.9`（`standalone` 模式），使用 `AsyncMilvusClient` 连接即可（详见 4.6）。
 
@@ -409,6 +413,8 @@ DOCKER_VOLUME_DIRECTORY=/data/milvus docker compose up -d
 | `EMBEDDING_MODEL` | `text-embedding-ada-002`（`.env` 覆盖为 `bge-m3`） | 请求体 `model` 字段 | 客户端 |
 | `EMBEDDING_MAX_RETRIES` | `3` | `backoff.on_exception` 的 `max_tries`（`max_time=30`） | 客户端 |
 | `EMBEDDING_RETRY_DELAY` | `1` | 重试延迟（预留） | **未被引用** |
+
+`EMBEDDING_API_URL` 指向的外部向量化服务与 `EMBEDDING_API_KEY` 属外部依赖：获取渠道由 `<Embedding 服务提供方>` 给出，责任人由 `<部署责任人>` 指定，仓库未提供其取值或部署实现。`EMBEDDING_API_URL` 不可达或鉴权失败时，`AsyncEmbeddingAPI._make_request` 抛出后由 `get_embedding` 向上抛出，`/health` 中 `embedding_api` 为 `unhealthy`、整体为 `degraded`，Excel 导入后台任务标记 `failed`；`.env` 中 `EMBEDDING_API_KEY` 为空时 `_get_headers()` 不添加 `Authorization` 头。
 
 ### 5.4 应用、上传、搜索与线程池
 
@@ -701,7 +707,7 @@ curl -X DELETE \
 
 ## 9. 测试脚本
 
-`my_test_unit/` 下是**可直接运行的 requests 脚本**，不是 pytest 用例：每个脚本有 `if __name__ == "__main__": main()`、命令行参数与中文控制台输出，统一使用 `BASE_URL = "http://localhost:33333"`。共 33 个 Python 测试脚本 + 5 个 `.xlsx` 样例文件。
+`my_test_unit/` 下是**可直接运行的 requests 脚本**，不是 pytest 用例：每个脚本有 `if __name__ == "__main__": main()`、命令行参数与中文控制台输出，统一使用 `BASE_URL = "http://localhost:33333"`。共 27 个 Python 测试脚本 + 5 个 `.xlsx` 样例文件。
 
 | 分组 | 脚本 | 覆盖内容 |
 | --- | --- | --- |
@@ -743,14 +749,14 @@ python vector_search_test.py "查询文本" 5 0.01 999 region_test
 12. **相似度语义**：`semantic_search` 直接把 COSINE 的 `distance` 当作 `similarity_score` 并用 `score_threshold` 过滤，且 `search_params` 使用 `{"metric_type":"COSINE","params":{"nprobe":10}}`（与 HNSW 索引及 `MILVUS_SEARCH_PARAM` 的 `ef` 不一致），调参前需结合 Milvus 版本确认。
 13. **混合客户端模型**：`AsyncMinioClient` 用 `asyncio.get_event_loop()` + `ThreadPoolExecutor` 包装同步 SDK；`query_collection_paginated` 又在线程里使用同步 `Collection` 与 `connections.connect`；`AsyncEmbeddingAPI` 使用 `aiohttp` + 信号量 + `backoff` 重试。三类并发模型并存，压测时需分别关注线程池大小、连接数与 `MAX_CONCURRENT_REQUESTS`。
 14. **删除语义偏宽松**：`delete_file_and_vectors` 在「MinIO 无匹配对象」「Milvus 无匹配向量」「集合不存在」等情况下也会把对应布尔值置为 `True`，路由随即返回 `success=True`；调用方应结合 `deleted_from_minio` / `deleted_from_milvus` 与日志判断实际清理情况。
-15. **`.env` 中 `MINIO_ENDPOINT` 端口写错**：单机编排把 MinIO API 映射为 `39000:9000`（宿主 `39000`），而仓库 `.env` 写的是 `MINIO_ENDPOINT=134.84.27.37:9000`，端口应为 **`39000`**（即 `134.84.27.37:39000` 或实际宿主 IP + `39000`）；不更正会连到错误端口。其余与该编排相关的配置（`MILVUS_URI=http://134.84.27.37:19530`、`MINIO_SECURE=false`、`minioadmin` 凭据）均正确或一致，凭据可直接沿用但属于默认弱口令（见第 2 条）。另外编排**不含 Embedding 服务**，三路 `/health` 中这一路必须另行部署。详见 4.3 / 4.6.2 / 4.6.5。
+15. **`MINIO_ENDPOINT` 端口**：仓库 `.env` 中 `MINIO_ENDPOINT` 使用 `39000` 端口，`MILVUS_URI` 使用 `19530` 端口，`MINIO_SECURE=false`；凭据为代码默认值（见第 2 条）。仓库中不含 Embedding 服务的实现，三路 `/health` 中这一路需由外部服务提供。详见 4.3 / 4.6.2 / 4.6.5。
 16. **单机编排的能力边界**：`standalone` + 单实例 etcd/MinIO + `MQ_TYPE=woodpecker` 面向本地开发与功能验证，不提供高可用；`version: '3.5'` 为旧式 Compose 声明，现代 `docker compose` 会忽略它。compose 的容器级 healthcheck 与 App 的 `/health` 是两层检查，且 `lifespan` 自检失败不阻断启动（第 6 条），需在编排健康后再启动 App。
 
 ---
 
 ## 11. 文档说明
 
-- 本文件有两类依据：① 仓库 `master` 分支源码归档包（解压后共 70 个文件）中的实际代码、`.env`、`.idea` 配置与测试脚本，用于描述**项目实现**；② 用户随附的 `docker-compose.yml`（单机 Milvus 部署编排），用于描述**基础设施部署环境**，集中整理在 4.6 节并交叉标注到 1.2、4.1、4.3、5.1、5.2 与第 10 节。该编排文件**不属于源码包体**。
-- 已按编排文件确认：仓库 `.env` 中 `MINIO_ENDPOINT` 的 `:9000` 为**端口笔误**，正确值为 `:39000`；相关勘误标注在 4.3、4.6.2、5.1 与第 10 节第 15 条。
+- 本文件有两类依据：① 仓库 `master` 分支源码归档包（解压后共 71 个文件）中的实际代码、`.env`、`.idea` 配置与测试脚本，用于描述**项目实现**；② 用户随附的 `docker-compose.yml`（单机 Milvus 部署编排），用于描述**基础设施部署环境**，集中整理在 4.6 节并交叉标注到 1.2、4.1、4.3、5.1、5.2 与第 10 节。该编排文件**不属于源码包体**。
+- 仓库 `.env` 中 `MINIO_ENDPOINT` 的端口为 `39000`；相关配置标注在 4.3、4.6.2、5.1 与第 10 节第 15 条。
 - 第 1.2 节的依赖列表、第 4 节的启动命令、4.6 节的部署/验证命令与第 8 节的调用示例属于基于上述材料的**使用建议**；仓库本身未提供依赖清单、Dockerfile 或部署脚本。
 - 接口字段以 `/docs` 自动生成的 Pydantic Schema 为最终参考；若代码或编排变更，请以对应文件为准同步更新本文档。

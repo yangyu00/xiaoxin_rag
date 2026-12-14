@@ -24,7 +24,7 @@ def run_query_by_ids_test(ids, collection_name=None, region_num=None):
     """
     执行 query_by_ids 接口测试
     :param ids: 要查询的向量 ID 列表 (List[str])
-    :param collection_mathe: 集合名称 (可选)
+    :param collection_name: 集合名称 (可选)
     :param region_num: 区域编号 (可选，用于指定分区)
     """
     # 构建 URL (假设新增的接口名为 /query_by_ids)

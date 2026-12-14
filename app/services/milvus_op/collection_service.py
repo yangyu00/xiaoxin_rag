@@ -370,9 +370,7 @@ class CollectionService:
                     # 如果 MyAsyncMilvusClient 已经管理了连接，最好复用其 alias。
                     # 假设 MyAsyncMilvusClient 使用的是 'default' 别名或者需要在当前线程重新连接
 
-                    # 方案 A: 如果 MyAsyncMilvusClient 内部使用了特定的 alias，这里需要一致
-                    # 方案 B (通用): 尝试连接，如果已连接则忽略异常
-                    from app.config import settings  # 假设你有 settings 模块存储 MILVUS_URI
+                    from app.config import settings
 
                     uri = getattr(settings, 'MILVUS_URI', 'http://localhost:19530')
 

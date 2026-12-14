@@ -12,7 +12,6 @@ DEFAULT_FILE_PATH = "knowledge.xlsx"
 DEFAULT_DESCRIPTION = "自动化测试上传文件"
 DEFAULT_TAGS = "test,automation,excel"
 DEFAULT_COLLECTION_NAME = "region_test"
-# 【新增】默认分区名和桶名 (根据实际业务需求可设为 None 或默认值)
 DEFAULT_PARTITION_NAME = "region999"
 DEFAULT_BUCKET_NAME = "yybucket"
 
@@ -27,7 +26,6 @@ MAX_POLL_ATTEMPTS = 30
 def upload_excel_file(file_path, description, tags, collection_name, partition_name=None, bucket_name=None):
     """
     执行 Excel 文件上传请求
-    【修正】增加了 partition_name 和 bucket_name 参数
     """
     if not os.path.exists(file_path):
         print(f"❌ 错误：文件 '{file_path}' 不存在。")
@@ -51,7 +49,6 @@ def upload_excel_file(file_path, description, tags, collection_name, partition_n
             files = {'file': (
                 os.path.basename(file_path), f, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
 
-            # 【修正】构造 data 字典，包含新增的两个参数
             # 注意：如果参数为 None，Form 表单通常会忽略或传空字符串，视 FastAPI 具体配置而定
             # 这里显式传入，若为 None 则不加入 data 字典或者传 None (requests 会处理)
             data = {
@@ -206,7 +203,6 @@ def main():
         description = sys.argv[2] if args_count > 2 else DEFAULT_DESCRIPTION
         tags = sys.argv[3] if args_count > 3 else DEFAULT_TAGS
         collection_name = sys.argv[4] if args_count > 4 else DEFAULT_COLLECTION_NAME
-        # 【修正】解析新增的参数
         partition_name = sys.argv[5] if args_count > 5 else DEFAULT_PARTITION_NAME
         bucket_name = sys.argv[6] if args_count > 6 else DEFAULT_BUCKET_NAME
 
@@ -217,7 +213,6 @@ def main():
     print(f"   桶名：{bucket_name}")
 
     # 1. 执行上传
-    # 【修正】调用时传入新增参数
     file_id = upload_excel_file(file_path, description, tags, collection_name, partition_name, bucket_name)
 
     if not file_id:

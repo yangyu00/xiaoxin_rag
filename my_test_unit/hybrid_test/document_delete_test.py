@@ -101,7 +101,7 @@ def delete_document(file_id, bucket_name=None, collection_name=None):
 
 def main():
     # 解析命令行参数
-    # 用法: python documents_delete_test.py [file_id] [bucket_name] [collection_name]
+    # 用法: python document_delete_test.py [file_id] [bucket_name] [collection_name]
 
     args_count = len(sys.argv)
 

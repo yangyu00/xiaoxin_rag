@@ -81,7 +81,7 @@ def search_documents(filename_query, bucket_name=None):
 
 def main():
     # 解析命令行参数
-    # 用法: python document_search_test.py [filename_query] [bucket_name]
+    # 用法: python documents_search_test.py [filename_query] [bucket_name]
 
     args_count = len(sys.argv)
 

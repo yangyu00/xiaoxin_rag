@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger(__name__)
 
 
-# --- Pydantic Models (保持不变) ---
+# --- Pydantic Models ---
 class SearchResultItem(BaseModel):
     """搜索结果项"""
     id: str = Field(..., description="向量ID")

@@ -1,4 +1,3 @@
-# app/minio_client.py
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor

@@ -15,7 +15,6 @@ logger = logging.getLogger(__name__)
 class AsyncEmbeddingAPI:
     """
     异步 Embedding API 客户端 (单例模式)
-    模仿 MinIO 和 Milvus 客户端构造，适用于依赖注入
     """
 
     _instance = None

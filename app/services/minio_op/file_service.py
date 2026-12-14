@@ -21,7 +21,6 @@ class FileService:
             bucket_name: Optional[str] = None,
             recursive: bool = True
     ) -> List[FileInfo]:
-        # 业务层处理默认值
         effective_bucket = bucket_name or settings.MINIO_BUCKET_NAME
 
         try:
@@ -40,7 +39,6 @@ class FileService:
             content_type: str,
             bucket_name: Optional[str] = None
     ) -> UploadResult:
-        # 业务层处理默认值
         effective_bucket = bucket_name or settings.MINIO_BUCKET_NAME
 
         if len(file_data) > settings.MAX_UPLOAD_SIZE:
@@ -61,7 +59,6 @@ class FileService:
             files: List[UploadFile],
             bucket_name: Optional[str] = None
     ) -> List[UploadResult]:
-        # 业务层处理默认值
         effective_bucket = bucket_name or settings.MINIO_BUCKET_NAME
 
         results = []

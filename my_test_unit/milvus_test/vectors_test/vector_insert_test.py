@@ -129,7 +129,7 @@ def run_insert_qa_test(
 
 def main():
     # 解析命令行参数
-    # 用法: python insert_qa_test.py [query] [answer] [collection_name] [region_num] [metadata_json]
+    # 用法: python vector_insert_test.py [query] [answer] [collection_name] [region_num] [metadata_json]
     # 为了简化，如果参数不足，使用默认值
 
     args_count = len(sys.argv) - 1

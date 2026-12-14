@@ -102,11 +102,7 @@ class BucketService:
     @staticmethod
     def _is_valid_bucket_name(name: str) -> bool:
         """
-        简单的桶名验证规则
-        MinIO/S3 标准：
-        1. 长度 3-63 字符
-        2. 只能包含小写字母、数字、连字符(-)和点号(.)
-        3. 必须以字母或数字开头和结尾
+        简单的桶名验证规则：长度 3-63 字符
         """
         if not name or len(name) < 3 or len(name) > 63:
             return False

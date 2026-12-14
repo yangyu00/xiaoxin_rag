@@ -121,7 +121,7 @@ async def upload_multiple_files(
 
 @router.post("/download")
 async def download_file(
-        request: FileOperationRequest,  # ← 注意拼写修正
+        request: FileOperationRequest,
         service: FileService = Depends(get_file_service)
 ):
     """下载文件"""

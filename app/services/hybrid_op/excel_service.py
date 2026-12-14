@@ -69,12 +69,12 @@ class ExcelUploadService(BaseDocumentService):
     ) -> Dict[str, Any]:
         """
         完整业务流程：
-        1. 生成 File ID
+        1. 确定集合（缺省 MILVUS_DEFAULT_COLLECTION）
         2. 上传原始文件到 MinIO
         3. 使用 Pandas 解析 Excel 内容
-        4. 构建文本块并调用 Embedding API
-        5. 检查/创建 Milvus 集合与分区
-        6. 将向量数据存入 Milvus
+        4. 调用 Embedding API 分批生成向量
+        5. 检查集合存在性，按 partition_name 或 region_num 确保分区存在
+        6. 组装 milvus_data_entries 批量 insert
         """
         minio_path = ""
         rows_processed = 0

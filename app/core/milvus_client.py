@@ -53,7 +53,6 @@ class MyAsyncMilvusClient(AsyncMilvusClient):
         )
         logger.info(f"✅ Collection '{collection_name}' created successfully.")
 
-    # --- 新增/补完功能开始 ---
 
     async def delete_collection_or_partition(
             self,

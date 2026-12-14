@@ -58,7 +58,6 @@ class QueryResponse(BaseModel):
 
 
 def to_dict(model_instance):
-    # 如果有 model_dump (v2)，就用它；否则用 dict (v1)
     if hasattr(model_instance, 'model_dump'):
         return model_instance.model_dump(exclude_none=True)
     return model_instance.dict(exclude_none=True)
