@@ -9,7 +9,7 @@
 - [1. 项目概述](#1-项目概述)
 - [2. 架构设计](#2-架构设计)
 - [3. 目录结构](#3-目录结构)
-- [4. 快速开始](#4-快速开始)
+- [4. 快速开始](#4-快速开始)（含 4.6 单机 Milvus 部署编排对接）
 - [5. 配置项详解](#5-配置项详解)
 - [6. 存储与数据模型](#6-存储与数据模型)
 - [7. API 参考](#7-api-参考)
@@ -56,6 +56,8 @@
 1. **MinIO**（S3 兼容对象存储，端口由 `MINIO_ENDPOINT` 指定）
 2. **Milvus**（`MILVUS_URI`，使用 `AsyncMilvusClient`）
 3. **Embedding API**（兼容 OpenAI `/v1/embeddings` 形态：请求 `{"input": 文本, "model": 模型名}`，响应取 `data[0].embedding`；`.env` 中模型为 `bge-m3`，向量维度 1024）
+
+其中前两项可由用户提供的单机 `docker-compose.yml` 一并拉起（etcd + MinIO + Milvus v2.6.9 standalone，见 **4.6 节**）；Embedding API 不在该编排内，仍需单独提供。
 
 ---
 
@@ -201,8 +203,8 @@ xiaoxin_rag/
 ### 4.1 前置条件
 
 - Python 3.11（与 `.idea/misc.xml` 记录一致）
-- 可访问的 MinIO 服务、Milvus 服务（2.5+ 支持 `AsyncMilvusClient`）
-- 一个兼容 OpenAI `/v1/embeddings` 的向量化服务；输出维度必须与 `MILVUS_VECTOR_DIMENSION`（默认 1024）一致
+- 可访问的 MinIO 服务、Milvus 服务（2.5+ 支持 `AsyncMilvusClient`）；本机若使用随附的 `docker-compose.yml`，按 **4.6 节** 用 Docker Compose 一键启动即可（服务端为 Milvus v2.6.9）
+- 一个兼容 OpenAI `/v1/embeddings` 的向量化服务；输出维度必须与 `MILVUS_VECTOR_DIMENSION`（默认 1024）一致，且该服务**不在**上述编排内
 
 ### 4.2 安装依赖
 
@@ -226,8 +228,8 @@ pip install fastapi uvicorn pydantic pydantic-settings python-multipart \
 最小可用配置示例（写成 `.env` 或直接导出环境变量）：
 
 ```dotenv
-# MinIO
-MINIO_ENDPOINT=<minio-host>:9000
+# MinIO（使用 4.6 节编排时，宿主侧 API 端口为 39000）
+MINIO_ENDPOINT=<minio-host>:39000
 MINIO_ACCESS_KEY=<access-key>
 MINIO_SECRET_KEY=<secret-key>
 MINIO_SECURE=false
@@ -250,6 +252,8 @@ EMBEDDING_MAX_RETRIES=3
 # 应用
 MAX_CONCURRENT_REQUESTS=10
 ```
+
+> **勘误**：仓库自带的 `.env` 把 `MINIO_ENDPOINT` 写成了 `134.84.27.37:9000`，端口写错了——按 4.6 节编排，宿主机暴露的 MinIO API 端口是 `39000`（容器内才是 `9000`），正确值应为 `134.84.27.37:39000`（或换成实际宿主 IP）。`MILVUS_URI=http://134.84.27.37:19530` 与编排一致，无需改动；`<access-key>` / `<secret-key>` 可填编排默认的 `minioadmin` / `minioadmin`。
 
 ### 4.4 启动
 
@@ -292,6 +296,75 @@ curl http://localhost:33333/health
 
 三项全部 `healthy` 时整体为 `healthy`，否则 `degraded`；检查过程抛异常时返回 503 与 `{"status": "unhealthy", ...}`。
 
+### 4.6 基础设施：单机 Milvus 部署（`docker-compose.yml`）
+
+项目依赖的 **MinIO + Milvus** 可以由一份单机 `docker-compose.yml` 一次性拉起（文件由用户提供，独立于源码包体）。该编排版本为 `3.5`，创建名为 `milvus` 的默认网络，三个服务均为 `security_opt: seccomp=unconfined`。
+
+#### 4.6.1 组件清单
+
+| 服务 | 容器名 | 镜像 | 角色与关键配置 |
+| --- | --- | --- | --- |
+| `etcd` | `milvus-etcd` | `quay.io/coreos/etcd:v3.6.6` | Milvus 元数据存储。`ETCD_AUTO_COMPACTION_MODE=revision`、`ETCD_AUTO_COMPACTION_RETENTION=1000`、`ETCD_QUOTA_BACKEND_BYTES=4294967296`（4 GiB）、`ETCD_SNAPSHOT_COUNT=50000`；启动命令 `etcd -advertise-client-urls=http://etcd:12379 -listen-client-urls http://0.0.0.0:12379 --data-dir /etcd` |
+| `minio` | `milvus-minio` | `minio/minio:RELEASE.2025-07-23T15-54-02Z` | 对象存储，**同时承担两种用途**：Milvus 内部对象存储（由 `standalone` 的 `MINIO_ADDRESS=minio:9000` 指向）与本项目业务文件桶。凭据 `MINIO_ACCESS_KEY=minioadmin` / `MINIO_SECRET_KEY=minioadmin`；命令 `minio server /minio_data --console-address ":39001"` |
+| `standalone` | `milvus-standalone` | `milvusdb/milvus:v2.6.9` | Milvus 单机服务，`restart: always`，命令 `["milvus", "run", "standalone"]`。`ETCD_ENDPOINTS=etcd:12379`、`MINIO_ADDRESS=minio:9000`、`MQ_TYPE=woodpecker`（内置消息队列，**无需额外部署 Pulsar/Kafka**）；`depends_on: etcd, minio` |
+
+版本对齐：编排中的服务端为 **Milvus v2.6.9**；项目侧的 `MyAsyncMilvusClient` 继承 `AsyncMilvusClient`（1.2 节按 `pymilvus` 2.5+ 推断），通过 `http://<host>:19530` 连接。注意 etcd 使用 `12379` 端口而非常见的 `2379`。
+
+#### 4.6.2 端口映射与项目配置对齐（最关键的对接点）
+
+| 宿主端口 | 容器端口 | 用途 | 对应项目配置 |
+| --- | --- | --- | --- |
+| `39000` | `minio:9000` | MinIO S3 API | **`MINIO_ENDPOINT`** |
+| `39001` | `minio:39001` | MinIO Console（浏览器） | — |
+| `19530` | `standalone:19530` | Milvus gRPC / SDK | **`MILVUS_URI`** |
+| `19091` | `standalone:9091` | Milvus `/healthz` 健康检查 | 运维检查，非项目配置 |
+| 未映射 | `etcd:12379` | 仅 compose 网络内访问 | — |
+
+> **勘误（重要）**：MinIO 的 API 端口在容器内是 `9000`，映射到宿主机后是 `39000`。仓库 `.env` 中的 `MINIO_ENDPOINT=134.84.27.37:9000` **端口写错了**，正确应为 `134.84.27.37:39000`（或实际宿主 IP + `39000`）；不改的话 App 会连到错误的 MinIO 端口。同机部署时 `MILVUS_URI=http://134.84.27.37:19530` 与编排一致、`MINIO_SECURE=false`（编排未启用 TLS）也都正确，无需改动；若把 App 也作为容器加入 `milvus` 网络，才改用服务名 `minio:9000` 与 `standalone:19530`。
+
+同机部署时建议的配置对应关系：
+
+| 变量 | 建议值 | 依据 |
+| --- | --- | --- |
+| `MINIO_ENDPOINT` | `<宿主IP>:39000` | 编排 `39000:9000`；仓库 `.env` 误写为 `:9000`，需更正 |
+| `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` | `minioadmin` / `minioadmin` | 编排 `environment`，与 `config.py` 默认值、仓库 `.env` 一致，可直接沿用（生产须改，见第 10 节） |
+| `MINIO_SECURE` | `false` | 编排使用 HTTP |
+| `MILVUS_URI` | `http://<宿主IP>:19530` | 编排 `19530:19530` |
+| `MILVUS_VECTOR_DIMENSION` | `1024` | 由 Embedding 模型决定，与编排无关；须与 `EMBEDDING_MODEL` 输出维度一致 |
+| `EMBEDDING_API_URL` | **需单独部署** | 编排 **不包含** Embedding 服务，见下文 |
+
+#### 4.6.3 启动与验证
+
+```bash
+# 在 docker-compose.yml 所在目录
+docker compose up -d
+docker compose ps
+
+# 通过宿主映射端口检查（容器内为 9000 / 9091）
+curl -f http://localhost:39000/minio/health/live
+curl -f http://localhost:19091/healthz
+# MinIO 控制台：http://localhost:39001
+
+# 指定数据卷根目录（默认当前目录下的 ./volumes）
+DOCKER_VOLUME_DIRECTORY=/data/milvus docker compose up -d
+```
+
+编排内置的健康检查：`etcd` 用 `etcdctl --endpoints=http://localhost:12379 endpoint health`、`minio` 用 `curl -f http://localhost:9000/minio/health/live`、`standalone` 用 `curl -f http://localhost:9091/healthz`；三者均为 `interval: 30s`、`timeout: 20s`、`retries: 3`，其中 `standalone` 额外有 `start_period: 90s`。`depends_on` 保证 etcd、minio 先于 Milvus 启动。
+
+**两层健康检查要区分**：compose 的 healthcheck 是容器级，项目的 `/health`（4.5 节）是应用级聚合 MinIO / Milvus / Embedding API。由于 `lifespan` 自检失败只记 warning、不阻断启动（见第 10 节），建议在 `docker compose ps` 显示三服务 healthy 之后再启动 App，并用 `/health` 复核。
+
+#### 4.6.4 数据持久化与网络
+
+- 三个服务的数据卷由 `${DOCKER_VOLUME_DIRECTORY:-.}/volumes/<服务名>` 挂载：`etcd → /etcd`、`minio → /minio_data`、`standalone → /var/lib/milvus`。设置 `DOCKER_VOLUME_DIRECTORY` 可统一迁移持久化目录。
+- 默认网络名为 `milvus`；`standalone` 通过服务名 `etcd:12379`、`minio:9000` 访问依赖，因此这些服务名不要随意改动。
+- `standalone` 设了 `restart: always`，宿主机重启后会自恢复。
+
+#### 4.6.5 编排未覆盖的部分
+
+这份编排**只提供 etcd、MinIO、Milvus 三项**，不包含 App 本身，也不包含 **Embedding API**。而项目的 `/health`、Excel 导入、QA 插入与 `semantic_search` 都强依赖 Embedding 服务：需另行部署兼容 OpenAI `/v1/embeddings` 的服务（仓库 `.env` 指向 `http://134.84.255.11:9401/v1/embeddings`，模型 `bge-m3`，输出维度 1024），并保证 `EMBEDDING_API_URL` 可达、`MILVUS_VECTOR_DIMENSION` 与之匹配。
+
+此外，这是 `standalone` 单机编排（配合 `MQ_TYPE=woodpecker`、单实例 etcd/MinIO），适合本地开发与功能验证；生产高可用需另做分布式部署与鉴权加固。
+
 ---
 
 ## 5. 配置项详解
@@ -302,13 +375,15 @@ curl http://localhost:33333/health
 
 | 变量 | 代码默认值 | 说明 | 使用情况 |
 | --- | --- | --- | --- |
-| `MINIO_ENDPOINT` | `localhost:9000` | MinIO 地址（`host:port`） | 用于 `_create_sync_client()` |
+| `MINIO_ENDPOINT` | `localhost:9000` | MinIO 地址（`host:port`）；**使用 4.6 节编排时应为 `<宿主IP>:39000`**，仓库 `.env` 误写为 `:9000` | 用于 `_create_sync_client()` |
 | `MINIO_ACCESS_KEY` | `minioadmin` | 访问密钥 | 同上 |
 | `MINIO_SECRET_KEY` | `minioadmin` | 私有密钥 | 同上 |
 | `MINIO_SECURE` | `False` | 是否启用 HTTPS | 同上 |
 | `MINIO_BUCKET_NAME` | `yybucket` | 默认业务桶；大量接口在未显式传 `bucket` 时回退到此值 | 高频使用 |
 | `MINIO_REGION` | `None` | 桶区域 | 传给 `Minio()` |
 | `MINIO_FILE_PREFIX` | `uploaded_files` | 混合文档业务的对象键根前缀 | `base_document_service`、`excel_service` |
+
+与单机编排的对应：`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` 的默认值 `minioadmin` 来自编排 `minio` 服务的 `environment`，`MINIO_SECURE=False` 对应其 HTTP 模式，这三项与仓库 `.env` 一致；**`MINIO_ENDPOINT` 是例外**——编排为 `39000:9000`，`.env` 误写成 `:9000`，须改为 `39000`（详见 4.6.2）。
 
 ### 5.2 Milvus
 
@@ -320,6 +395,8 @@ curl http://localhost:33333/health
 | `MILVUS_DEFAULT_COLLECTION` | `region_test` | 未显式指定集合时的默认集合 | 向量服务、文档删除/上传等 |
 | `MILVUS_VECTOR_DIMENSION` | `1024` | 向量维度；同时用于 Schema、零向量占位与维度校验 | 高频使用 |
 | `MILVUS_SEARCH_PARAM` | `{"metric_type": "COSINE", "params": {"ef": 64}}` | 搜索参数（预留） | **未被引用**，搜索时硬编码 `{"metric_type": "COSINE", "params": {"nprobe": 10}}` |
+
+与单机编排的对应：`MILVUS_URI` 默认 `http://localhost:19530` 正好对应编排的 `19530:19530` 映射；服务端镜像为 `milvusdb/milvus:v2.6.9`（`standalone` 模式），使用 `AsyncMilvusClient` 连接即可（详见 4.6）。
 
 ### 5.3 Embedding API
 
@@ -666,11 +743,14 @@ python vector_search_test.py "查询文本" 5 0.01 999 region_test
 12. **相似度语义**：`semantic_search` 直接把 COSINE 的 `distance` 当作 `similarity_score` 并用 `score_threshold` 过滤，且 `search_params` 使用 `{"metric_type":"COSINE","params":{"nprobe":10}}`（与 HNSW 索引及 `MILVUS_SEARCH_PARAM` 的 `ef` 不一致），调参前需结合 Milvus 版本确认。
 13. **混合客户端模型**：`AsyncMinioClient` 用 `asyncio.get_event_loop()` + `ThreadPoolExecutor` 包装同步 SDK；`query_collection_paginated` 又在线程里使用同步 `Collection` 与 `connections.connect`；`AsyncEmbeddingAPI` 使用 `aiohttp` + 信号量 + `backoff` 重试。三类并发模型并存，压测时需分别关注线程池大小、连接数与 `MAX_CONCURRENT_REQUESTS`。
 14. **删除语义偏宽松**：`delete_file_and_vectors` 在「MinIO 无匹配对象」「Milvus 无匹配向量」「集合不存在」等情况下也会把对应布尔值置为 `True`，路由随即返回 `success=True`；调用方应结合 `deleted_from_minio` / `deleted_from_milvus` 与日志判断实际清理情况。
+15. **`.env` 中 `MINIO_ENDPOINT` 端口写错**：单机编排把 MinIO API 映射为 `39000:9000`（宿主 `39000`），而仓库 `.env` 写的是 `MINIO_ENDPOINT=134.84.27.37:9000`，端口应为 **`39000`**（即 `134.84.27.37:39000` 或实际宿主 IP + `39000`）；不更正会连到错误端口。其余与该编排相关的配置（`MILVUS_URI=http://134.84.27.37:19530`、`MINIO_SECURE=false`、`minioadmin` 凭据）均正确或一致，凭据可直接沿用但属于默认弱口令（见第 2 条）。另外编排**不含 Embedding 服务**，三路 `/health` 中这一路必须另行部署。详见 4.3 / 4.6.2 / 4.6.5。
+16. **单机编排的能力边界**：`standalone` + 单实例 etcd/MinIO + `MQ_TYPE=woodpecker` 面向本地开发与功能验证，不提供高可用；`version: '3.5'` 为旧式 Compose 声明，现代 `docker compose` 会忽略它。compose 的容器级 healthcheck 与 App 的 `/health` 是两层检查，且 `lifespan` 自检失败不阻断启动（第 6 条），需在编排健康后再启动 App。
 
 ---
 
 ## 11. 文档说明
 
-- 本文件依据仓库 `master` 分支源码归档包（解压后共 70 个文件）中的实际代码、配置与测试脚本整理，未引入仓库之外的实现细节。
-- 第 1.2 节的依赖列表、第 4 节的启动命令与第 8 节的调用示例属于基于源码的**使用建议**；仓库本身未提供依赖清单或部署脚本。
-- 接口字段以 `/docs` 自动生成的 Pydantic Schema 为最终参考；若代码变更，请以源码为准同步更新本文档。
+- 本文件有两类依据：① 仓库 `master` 分支源码归档包（解压后共 70 个文件）中的实际代码、`.env`、`.idea` 配置与测试脚本，用于描述**项目实现**；② 用户随附的 `docker-compose.yml`（单机 Milvus 部署编排），用于描述**基础设施部署环境**，集中整理在 4.6 节并交叉标注到 1.2、4.1、4.3、5.1、5.2 与第 10 节。该编排文件**不属于源码包体**。
+- 已按编排文件确认：仓库 `.env` 中 `MINIO_ENDPOINT` 的 `:9000` 为**端口笔误**，正确值为 `:39000`；相关勘误标注在 4.3、4.6.2、5.1 与第 10 节第 15 条。
+- 第 1.2 节的依赖列表、第 4 节的启动命令、4.6 节的部署/验证命令与第 8 节的调用示例属于基于上述材料的**使用建议**；仓库本身未提供依赖清单、Dockerfile 或部署脚本。
+- 接口字段以 `/docs` 自动生成的 Pydantic Schema 为最终参考；若代码或编排变更，请以对应文件为准同步更新本文档。
