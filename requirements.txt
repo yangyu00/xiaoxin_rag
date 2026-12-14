@@ -1,0 +1,14 @@
+# 运行时依赖（依据源码 import 整理）
+fastapi>=0.110
+uvicorn>=0.27
+pydantic>=2.6
+pydantic-settings>=2.2
+python-multipart>=0.0.9
+pymilvus>=2.5
+minio>=7.2
+aiohttp>=3.9
+backoff>=2.2
+pandas>=2.0
+openpyxl>=3.1
+# validate_excel_file 允许 .xls，读取时需要对应引擎
+xlrd>=2.0

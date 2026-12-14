@@ -1,0 +1,3 @@
+-r requirements.txt
+# tools/smoke_test.py 使用
+requests>=2.31
