@@ -57,7 +57,7 @@
 2. **Milvus**（`MILVUS_URI`，使用 `AsyncMilvusClient`）
 3. **Embedding API**（兼容 OpenAI `/v1/embeddings` 形态：请求 `{"input": 文本, "model": 模型名}`，响应取 `data[0].embedding`；`.env` 中模型为 `bge-m3`，向量维度 1024）
 
-其中前两项可由用户提供的单机 `docker-compose.yml` 一并拉起（etcd + MinIO + Milvus v2.6.9 standalone，见 **4.6 节**）；Embedding API 不在该编排内，仍需单独提供。
+其中前两项可由用户提供的单机 `docker-compose.yml` 一并拉起（etcd + MinIO + Milvus v2.6.28 standalone，见 **4.6 节**）；Embedding API 不在该编排内，仍需单独提供。
 
 ---
 
@@ -203,7 +203,7 @@ xiaoxin_rag/
 ### 4.1 前置条件
 
 - Python 3.11（与 `.idea/misc.xml` 记录一致）
-- 可访问的 MinIO 服务、Milvus 服务（2.5+ 支持 `AsyncMilvusClient`）；本机若使用随附的 `docker-compose.yml`，按 **4.6 节** 用 Docker Compose 一键启动即可（服务端为 Milvus v2.6.9）
+- 可访问的 MinIO 服务、Milvus 服务（2.5+ 支持 `AsyncMilvusClient`）；本机若使用随附的 `docker-compose.yml`，按 **4.6 节** 用 Docker Compose 一键启动即可（服务端为 Milvus v2.6.28）
 - 一个兼容 OpenAI `/v1/embeddings` 的向量化服务；输出维度必须与 `MILVUS_VECTOR_DIMENSION`（默认 1024）一致，且该服务**不在**上述编排内
 
 ### 4.2 安装依赖
@@ -308,9 +308,9 @@ curl http://localhost:33333/health
 | --- | --- | --- | --- |
 | `etcd` | `milvus-etcd` | `quay.io/coreos/etcd:v3.6.6` | Milvus 元数据存储。`ETCD_AUTO_COMPACTION_MODE=revision`、`ETCD_AUTO_COMPACTION_RETENTION=1000`、`ETCD_QUOTA_BACKEND_BYTES=4294967296`（4 GiB）、`ETCD_SNAPSHOT_COUNT=50000`；启动命令 `etcd -advertise-client-urls=http://etcd:12379 -listen-client-urls http://0.0.0.0:12379 --data-dir /etcd` |
 | `minio` | `milvus-minio` | `minio/minio:RELEASE.2025-07-23T15-54-02Z` | 对象存储，**同时承担两种用途**：Milvus 内部对象存储（由 `standalone` 的 `MINIO_ADDRESS=minio:9000` 指向）与本项目业务文件桶。凭据 `MINIO_ACCESS_KEY=minioadmin` / `MINIO_SECRET_KEY=minioadmin`；命令 `minio server /minio_data --console-address ":39001"` |
-| `standalone` | `milvus-standalone` | `milvusdb/milvus:v2.6.9` | Milvus 单机服务，`restart: always`，命令 `["milvus", "run", "standalone"]`。`ETCD_ENDPOINTS=etcd:12379`、`MINIO_ADDRESS=minio:9000`、`MQ_TYPE=woodpecker`（内置消息队列，**无需额外部署 Pulsar/Kafka**）；`depends_on: etcd, minio` |
+| `standalone` | `milvus-standalone` | `milvusdb/milvus:v2.6.28` | Milvus 单机服务，`restart: always`，命令 `["milvus", "run", "standalone"]`。`ETCD_ENDPOINTS=etcd:12379`、`MINIO_ADDRESS=minio:9000`、`MQ_TYPE=woodpecker`（内置消息队列，**无需额外部署 Pulsar/Kafka**）；`depends_on: etcd, minio` |
 
-版本对齐：编排中的服务端为 **Milvus v2.6.9**；项目侧的 `MyAsyncMilvusClient` 继承 `AsyncMilvusClient`（1.2 节按 `pymilvus` 2.5+ 推断），通过 `http://<host>:19530` 连接。注意 etcd 使用 `12379` 端口而非常见的 `2379`。
+版本对齐：编排中的服务端为 **Milvus v2.6.28**；项目侧的 `MyAsyncMilvusClient` 继承 `AsyncMilvusClient`（1.2 节按 `pymilvus` 2.5+ 推断），通过 `http://<host>:19530` 连接。注意 etcd 使用 `12379` 端口而非常见的 `2379`。
 
 #### 4.6.2 端口映射与项目配置对齐（最关键的对接点）
 
@@ -400,7 +400,7 @@ DOCKER_VOLUME_DIRECTORY=/data/milvus docker compose up -d
 
 `MILVUS_PARTITION_NAMES` 的完整取值（`app/config.py`）：`region999`、`region531`、`region532`、`region533`、`region534`、`region535`、`region536`、`region537`、`region538`、`region539`、`region530`、`region543`、`region546`、`region631`、`region632`、`region633`、`region634`、`region635`。
 
-与单机编排的对应：`MILVUS_URI` 默认 `http://localhost:19530` 正好对应编排的 `19530:19530` 映射；服务端镜像为 `milvusdb/milvus:v2.6.9`（`standalone` 模式），使用 `AsyncMilvusClient` 连接即可（详见 4.6）。
+与单机编排的对应：`MILVUS_URI` 默认 `http://localhost:19530` 正好对应编排的 `19530:19530` 映射；服务端镜像为 `milvusdb/milvus:v2.6.28`（`standalone` 模式），使用 `AsyncMilvusClient` 连接即可（详见 4.6）。
 
 ### 5.3 Embedding API
 
