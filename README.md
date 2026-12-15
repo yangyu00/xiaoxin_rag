@@ -2,7 +2,7 @@
 
 基于 FastAPI 的 RAG 知识库后端：**MinIO 存原始文件、Milvus 存向量、外部 Embedding API 负责文本向量化**。以 Excel 知识表批量导入为核心入口，同时提供 QA 对维护、语义检索、集合/分区/存储桶管理等 HTTP 接口。
 
-本项目为原仓库的一次**保持接口契约不变**的彻底重构，重构说明见 [REFACTORING.md](REFACTORING.md)。
+本项目为原仓库的一次**保持接口契约不变**的彻底重构：对外 HTTP 接口（路径、方法、参数位置与默认值、状态码、响应字段、tags）保持一致，仅重排内部结构、消除冗余并补齐工程化配套。相对原实现的少量对外可见差异见「与原实现的契约差异」。
 
 ## 架构
 
@@ -36,8 +36,7 @@ xiaoxin_rag/
 ├── .gitignore
 ├── requirements.txt
 ├── requirements-dev.txt
-├── README.md
-└── REFACTORING.md
+└── README.md
 ```
 
 ## 快速开始
@@ -69,6 +68,8 @@ curl http://localhost:33333/health
 | Embedding | `EMBEDDING_API_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`、`EMBEDDING_API_TIMEOUT`、`EMBEDDING_API_BATCH_SIZE`、`EMBEDDING_MAX_RETRIES` |
 | 运行 | `MAX_UPLOAD_SIZE`、`MAX_CONCURRENT_REQUESTS`、`THREAD_POOL_EXECUTOR_WORKERS`、`APP_TITLE`、`APP_VERSION`、`API_PREFIX` |
 
+`MILVUS_QUERY_BACKEND` 以 `Literal["search_hydrate", "direct_query"]` 约束取值，拼错会在启动期报错而不是静默回退。
+
 > 仓库自带的 `.env` 含内网地址与开发用明文口令，部署前请替换并改用密钥管理，避免入库。
 
 ## 接口概览
@@ -85,6 +86,17 @@ curl http://localhost:33333/health
 
 典型流程：上传 Excel → 轮询 `/status/{file_id}` → `POST /api/v1/milvus_op/vectors/semantic_search` 检索。
 
+## 与原实现的契约差异
+
+以下为重构时相对原始仓库仅有的几处对外可见变化；路径、方法、参数位置与默认值、状态码、响应字段均保持一致：
+
+- `UploadResult` 新增可选 `error` 字段：`/minio_op/files/upload` 与 `/upload-multiple` 使用 `response_model_exclude_unset=True`，**成功响应不含该字段**，仅失败项会额外带上 `error`。这是 OpenAPI 组件 schema 的唯一结构差异。
+- 错误 `detail` 去掉重复的包装前缀（如 `Failed to list buckets: List buckets failed: ...` 简化为后者），状态码与 `{"detail": ...}` 结构不变。
+- `insert_qa` 未指定 `region_num` 时不再以 `None` 调用 `has_partition` / `create_partition`，与 Excel 导入侧逻辑统一。
+- `semantic_search` 的 `distance` 由相似度副本修正为真正的余弦距离，见下节。
+
+原实现中以下配置项均无引用、已被清理，配置了也不会生效：`ALLOWED_EXTENSIONS`、`MAX_ROWS_PER_FILE`、`SEARCH_TOP_K`、`SEARCH_SCORE_THRESHOLD`、`MAX_WORKERS`、`MILVUS_TIMEOUT`、`MILVUS_SEARCH_PARAM`、`EMBEDDING_RETRY_DELAY`。其中 `MILVUS_SEARCH_PARAM` 的 `ef:64` 语义已由 `MILVUS_SEARCH_EF` 重新落地并真正生效；实际行为由 `validate_excel_file()`、路由默认值与 `build_search_params()` 决定。
+
 ## 冒烟测试
 
 ```bash
@@ -96,6 +108,14 @@ python tools/smoke_test.py document-delete file_id=<任务ID>
 ```
 
 参数以 `key=value` 覆盖默认值，`--base-url` 可切换服务地址；删除类场景需交互确认。
+
+## 检索参数与得分语义
+
+业务集合索引为 **HNSW + COSINE**（`M=16, efConstruction=200`），查询参数是 `ef` 而非 `nprobe`（后者属于 IVF 族索引，传入会被忽略或触发参数错误）。`app/constants.py` 的 `build_search_params(limit)` 返回 `{"metric_type":"COSINE","params":{"ef": ...}}`，取 `max(MILVUS_SEARCH_EF, limit)` 并夹到上限 `32768`，由 `MILVUS_SEARCH_EF`（默认 64）调节；`semantic_search` 按 `top_k` 构造，回填分支按 `limit=999` 构造，始终保证 `ef >= limit`。调大 `ef` 可提升召回，但延迟大致线性上升，建议压测后再改。
+
+- `similarity_score`：Milvus COSINE 返回的归一化余弦相似度，`[-1,1]`，**越大越相似**。
+- `distance`：`round(1 - similarity_score, 4)`，余弦距离 `[0,2]`，**越小越近**；与 `similarity_score` 互补且两者之和为 1。结果按相似度降序，因此天然也是距离升序。字段名保留，数值语义已修正；下游若曾按「distance 越小越近」做排序或计算，现在与常识一致。
+- `score_threshold`：相似度下限 `[0,1]`，低于该值的结果被过滤；负相似度结果默认仍被过滤，实际返回的 `distance` 一般在 `[0,1]`。
 
 ## 查询后端真机验证与切换
 
@@ -124,10 +144,13 @@ python tools/verify_query_backend.py --collection region_test --report report.js
 
 ## 已知约束
 
+这些是原仓库的已知约束或历史契约，为保证业务功能不变而原样保留，后续可单独评估：
+
 - 上传任务状态是**进程内内存**，重启丢失、多实例不共享；`UploadTaskStore` 已把状态封装成可替换对象，接 Redis 只需实现同一组方法。
 - `GET /documents_search` 的 `bucket_name` 仍是 `Form` 参数（历史契约），不传即走默认桶。
 - `/` 返回的 `endpoints` 含历史路径提示，为兼容既有调用方保留，实际路径见上表。
-- CORS 为 `allow_origins=["*"]` + `allow_credentials=True`，生产环境应限制来源。
-- 检索参数已按 HNSW 索引改为 `ef`，由 `MILVUS_SEARCH_EF` 调节并自动保证 `ef >= limit`；调大可提升召回，但延迟会线性上升，建议压测后再改。
-- `semantic_search` 的 `distance` 为余弦距离 `1 - similarity_score`（`[0,2]`，**越小越近**），与 `similarity_score` 互补；`score_threshold` 仍是相似度下限，过滤与结果排序逻辑不变。
+- CORS 为 `allow_origins=["*"]` + `allow_credentials=True`，生产环境应限制来源；启动自检失败只记 warning、不阻断启动，请用 `/health` 复核。
+- `delete_file_and_vectors` 采用宽松成功语义：MinIO 侧无匹配对象、Milvus 侧无匹配向量都算对应侧成功。
+- Embedding 单条失败时以**零向量占位**（`get_embeddings_batch` 与输入等长），输入文本超长会截断到 `MAX_EMBEDDING_TEXT_LENGTH=8000` 字符。
+- `.env` 沿用原仓库内容（含内网地址与明文开发口令），仅新增 `.env.example` 与 `.gitignore` 提示，部署前请替换并改用密钥管理。
 - `get_qa_by_ids` 默认仍保留 `search` 回填 `metadata` 的绕法（见上节），未经真机验证不要切换 `MILVUS_QUERY_BACKEND`。
