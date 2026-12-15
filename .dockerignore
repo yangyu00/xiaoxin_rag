@@ -1,0 +1,24 @@
+# 含明文凭据，绝不进镜像；改由 docker run -e / --env-file 注入
+.env
+.env.*
+!.env.example
+
+# IDE / VCS / 缓存
+.idea/
+.git/
+.gitignore
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+venv/
+
+# 本地产物与归档，避免污染构建上下文
+docker_image/
+*.tar
+*.tar.gz
+*.whl
+wheels/
+deps/
+build/
+downloaded_file
