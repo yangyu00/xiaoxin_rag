@@ -60,7 +60,7 @@ class EmbeddingClient:
         backoff.expo,
         (aiohttp.ClientError, asyncio.TimeoutError),
         max_tries=settings.EMBEDDING_MAX_RETRIES,
-        max_time=30,
+        max_time=settings.EMBEDDING_RETRY_MAX_TIME,
     )
     async def _request_batch(self, texts: List[str]) -> List[List[float]]:
         """一次 POST 向量化整批文本，按响应 index 还原成与输入等长、同序的列表。"""
@@ -98,11 +98,11 @@ class EmbeddingClient:
             )
         vectors = [by_index[i] for i in range(len(texts))]
 
-        mismatched = [len(v) for v in vectors if len(v) != settings.MILVUS_VECTOR_DIMENSION]
-        if mismatched:
+        bad_dim = next((len(v) for v in vectors if len(v) != settings.MILVUS_VECTOR_DIMENSION), None)
+        if bad_dim is not None:
             logger.warning(
-                "Embedding dimension mismatch: expected %s, got %s in %s/%s vectors",
-                settings.MILVUS_VECTOR_DIMENSION, mismatched[0], len(mismatched), len(vectors),
+                "Embedding dimension mismatch: expected %s, got at least one vector with %s",
+                settings.MILVUS_VECTOR_DIMENSION, bad_dim,
             )
         return vectors
 
@@ -119,28 +119,32 @@ class EmbeddingClient:
             logger.warning("Text truncated to %s characters", MAX_EMBEDDING_TEXT_LENGTH)
         return await self._make_request(cleaned_text)
 
-    async def _fallback_batch(self, batch: List[str], start: int) -> List[List[float]]:
+    async def _fallback_batch(self, batch: List[str]) -> List[List[float]]:
         """整批失败时降级为逐条；单条仍失败以零向量占位，保证与输入等长。"""
         results = await asyncio.gather(
             *(self._make_request(text) for text in batch), return_exceptions=True
         )
+        # 只读占位：下游仅用于写入 Milvus，不会被原地修改，无需逐条复制 1024 个 float
         zero = [0.0] * settings.MILVUS_VECTOR_DIMENSION
         vectors: List[List[float]] = []
         for offset, result in enumerate(results):
             if isinstance(result, Exception):
-                logger.error("Failed to get embedding for text %s: %s", start + offset, result)
-                vectors.append(zero.copy())
+                logger.error("Failed to get embedding for text %s: %s", offset, result)
+                vectors.append(zero)
             else:
                 vectors.append(result)
         return vectors
 
     async def get_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
-        """分批并发生成向量；单条失败时以零向量占位，保证与输入等长。"""
-        cleaned_texts = []
-        for text in texts:
-            cleaned = text.strip()
-            if cleaned:
-                cleaned_texts.append(cleaned[:MAX_EMBEDDING_TEXT_LENGTH])
+        """分批并发生成向量。
+
+        返回与「清洗后非空文本」等长、同序的列表：空文本会被过滤，超长文本被截断；
+        单条失败时以零向量占位。调用方按相同清洗规则分块传入即可对齐行数。
+        """
+        cleaned_texts = [
+            cleaned for cleaned in (text.strip()[:MAX_EMBEDDING_TEXT_LENGTH] for text in texts)
+            if cleaned
+        ]
         if not cleaned_texts:
             return []
 
@@ -154,16 +158,15 @@ class EmbeddingClient:
 
         all_embeddings: List[List[float]] = []
         for batch_index, (batch, result) in enumerate(zip(batches, results), start=1):
-            start = (batch_index - 1) * self.batch_size
             if isinstance(result, Exception):
                 logger.warning(
                     "Batch %s/%s failed (%s), falling back to per-text requests",
                     batch_index, len(batches), result,
                 )
-                all_embeddings.extend(await self._fallback_batch(batch, start))
+                all_embeddings.extend(await self._fallback_batch(batch))
             else:
                 all_embeddings.extend(result)
-            logger.info("Processed batch %s/%s", batch_index, len(batches))
+        logger.debug("Processed %s embedding batches (%s texts)", len(batches), len(cleaned_texts))
         return all_embeddings
 
     async def get_model_info(self) -> Dict[str, Any]:

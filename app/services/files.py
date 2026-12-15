@@ -7,7 +7,7 @@ from fastapi import UploadFile
 
 from app.config import settings
 from app.core.minio_client import AsyncMinioClient
-from app.errors import BadRequestError, NotFoundError
+from app.errors import BadRequestError
 from app.schemas.minio import FileInfo, UploadResult
 
 
@@ -38,65 +38,55 @@ class FileService:
             bucket_name=self._bucket(bucket_name),
         )
 
+    @staticmethod
+    def _failed_result(filename: str, bucket: str, content_type: Optional[str],
+                       reason: str) -> UploadResult:
+        return UploadResult(
+            filename=filename,
+            bucket=bucket,
+            etag="",
+            version_id=None,
+            content_type=content_type,
+            size=0,
+            error=reason,
+        )
+
     async def upload_multiple_files(self, files: List[UploadFile],
                                     bucket_name: Optional[str] = None) -> List[UploadResult]:
+        """复用单文件上传路径，限并发并按请求顺序返回结果。"""
         effective_bucket = self._bucket(bucket_name)
-        results: List[UploadResult] = []
-        pending = []
+        semaphore = asyncio.Semaphore(settings.MINIO_UPLOAD_CONCURRENCY)
 
-        for file in files:
-            content = await file.read()
-            if len(content) > settings.MAX_UPLOAD_SIZE:
-                results.append(UploadResult(
-                    filename=file.filename,
-                    bucket=effective_bucket,
-                    etag="",
-                    version_id=None,
-                    content_type=file.content_type,
-                    size=0,
-                    error=f"File too large. Max size: {settings.MAX_UPLOAD_SIZE} bytes",
-                ))
-                continue
-            pending.append((file.filename, file.content_type, self.minio.upload_file(
-                file_data=content,
-                filename=file.filename,
-                content_type=file.content_type,
-                bucket_name=effective_bucket,
-            )))
+        async def run_one(file: UploadFile) -> UploadResult:
+            # 读取也放进信号量内，内存中最多同时存在 MINIO_UPLOAD_CONCURRENCY 个文件体
+            async with semaphore:
+                content = await file.read()
+                try:
+                    return await self.upload_file(
+                        file_data=content,
+                        filename=file.filename,
+                        content_type=file.content_type,
+                        bucket_name=effective_bucket,
+                    )
+                except Exception as e:
+                    return self._failed_result(file.filename, effective_bucket, file.content_type, str(e))
 
-        if pending:
-            outcomes = await asyncio.gather(*(task for _, _, task in pending), return_exceptions=True)
-            for (filename, content_type, _), outcome in zip(pending, outcomes):
-                if isinstance(outcome, Exception):
-                    results.append(UploadResult(
-                        filename=filename,
-                        bucket=effective_bucket,
-                        etag="",
-                        version_id=None,
-                        content_type=content_type,
-                        size=0,
-                        error=str(outcome),
-                    ))
-                else:
-                    results.append(outcome)
-        return results
+        outcomes = await asyncio.gather(*(run_one(file) for file in files), return_exceptions=True)
+        return [
+            outcome if isinstance(outcome, UploadResult)
+            else self._failed_result(file.filename, effective_bucket, file.content_type, str(outcome))
+            for file, outcome in zip(files, outcomes)
+        ]
 
     async def download_file_stream(self, filename: str, bucket_name: Optional[str] = None):
-        try:
-            return await self.minio.download_file_stream(
-                filename=filename, bucket_name=self._bucket(bucket_name)
-            )
-        except Exception as e:
-            # 下载失败统一按 404 返回
-            raise NotFoundError(f"File not found: Download failed: {e}")
+        return await self.minio.download_file_stream(
+            filename=filename, bucket_name=self._bucket(bucket_name)
+        )
 
     async def get_file_info(self, filename: str, bucket_name: Optional[str] = None) -> FileInfo:
-        try:
-            return await self.minio.get_file_info(
-                filename=filename, bucket_name=self._bucket(bucket_name)
-            )
-        except Exception as e:
-            raise NotFoundError(f"Get file info failed: {e}")
+        return await self.minio.get_file_info(
+            filename=filename, bucket_name=self._bucket(bucket_name)
+        )
 
     async def delete_file(self, filename: str, bucket_name: Optional[str] = None) -> bool:
         return await self.minio.delete_file(filename=filename, bucket_name=self._bucket(bucket_name))

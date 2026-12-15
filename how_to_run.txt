@@ -39,6 +39,10 @@ cp .env.example .env
             EMBEDDING_MAX_RETRIES
   运行参数  MAX_UPLOAD_SIZE / MAX_CONCURRENT_REQUESTS /
             THREAD_POOL_EXECUTOR_WORKERS / APP_TITLE / APP_VERSION / API_PREFIX
+  可选调优  MINIO_DOWNLOAD_CHUNK_SIZE / MINIO_UPLOAD_CONCURRENCY /
+            MILVUS_HYDRATE_SEARCH_LIMIT / EMBEDDING_RETRY_MAX_TIME /
+            EMBEDDING_INSERT_CHUNK_SIZE / TASK_STORE_MAX_SIZE
+            （均有代码默认值，完整字段与口径以 app/config.py 为准）
   部署侧   XIAOXIN_PORT（端口，默认 33333）、TZ（默认 Asia/Shanghai）
 凭据注入清单（以下值只留占位说明，绝不写死在镜像 config.Env 里）：
   MINIO_ACCESS_KEY=<access-key>、MINIO_SECRET_KEY=<secret-key>、
@@ -59,7 +63,7 @@ chmod +x run.sh
 ./run.sh serve                 # 只启动查询 API，后台
 ./run.sh smoke --list          # 列出冒烟测试场景（自动前台）
 ./run.sh smoke vector-search query="宽带无法撤单" top_k=5
-./run.sh verify --collection region_test --report report.json
+./run.sh verify --collection region_test --report report.json   # 切换 direct_query 前必须做的只读复验
 ./run.sh shell                 # 进容器 /bin/sh（自动前台）
 ./run.sh logs                  # 跟踪容器日志，不停止容器
 ./run.sh stop                  # 归档日志后停止并删除容器
@@ -204,7 +208,7 @@ STARTUP_CHECK_SECONDS（默认 3）只判容器是否存活 / 是否崩溃循环
 启动后自检：
 curl http://localhost:33333/
 curl http://localhost:33333/docs
-curl http://localhost:33333/openapi.json      # 31 个路径（含 / 与 /health）
+curl http://localhost:33333/openapi.json      # 29 个路径（含 / 与 /health，不含 /docs 等 UI 路径）
 curl http://localhost:33333/health            # 聚合外部依赖状态，仅作复核
 / 是纯本地端点，不依赖任何外部服务，200 即代表服务已就绪；健康检查
 （Dockerfile 的 HEALTHCHECK 与离线 tar 的 config.Healthcheck）也用 /。

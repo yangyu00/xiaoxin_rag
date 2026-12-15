@@ -49,10 +49,8 @@ async def excel_upload(
 
     try:
         file_content = await file.read()
-    except HTTPException:
-        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to read file: {e}") from e
     if not file_content:
         raise HTTPException(status_code=400, detail="File is empty")
 
@@ -105,7 +103,7 @@ async def list_tasks(limit: int = 20, skip: int = 0,
 @router.get("/documents_search", response_model=FileListResponse)
 async def search_files_by_filename(
         filename_query: str,
-        bucket_name: Optional[str] = Form(None),
+        bucket_name: Optional[str] = Query(None),
         service: DocumentService = Depends(get_document_service)
 ):
     """

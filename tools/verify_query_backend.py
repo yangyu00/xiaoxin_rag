@@ -6,22 +6,26 @@
     - 可连通的 Milvus 服务（--uri，默认取 .env / settings.MILVUS_URI）
     - 已安装 requirements.txt 中的 pymilvus（脚本直接调用生产用的 MilvusGateway）
 
-注意：结论只对「运行本脚本时所连的那个 Milvus + pymilvus 组合」有效，
-请在与生产一致的环境里跑。本地 .db 形式的 Milvus Lite 可用于脚本自检
-（需自行 `pip install milvus-lite`），但它不支持分区、且索引能力有限，
-不能作为生产切换的依据。
+注意：结论只对「运行本脚本时所连的那个 Milvus + pymilvus 组合 + 被验证的集合/数据」有效。
+**临时集合模式验证的是刚写入的新集合，不构成对既有业务集合的切换依据**：
+历史数据（开启动态字段、已 seal/compact 的 segment、含中文键/长文本的 JSON）
+上 query 可能返回 null metadata，而 get / search 正常。**切换前必须对目标集合跑只读模式**。
+本地 .db 形式的 Milvus Lite 可用于脚本自检（需自行 `pip install milvus-lite`），
+但它不支持分区、且索引能力有限，不能作为生产切换的依据。
 
 两种模式：
-    1) 临时集合模式（默认，推荐）：自建与生产同构的集合、插入含边界值的 JSON
-       metadata，跑完对比 get / query / 生产网关（MilvusGateway.query_by_filter）三种取数，最后删除临时集合。
-    2) 只读模式（--collection NAME）：不写入任何数据，从既有集合抽样 id，
-       对比 get 与 query 返回的 metadata 是否一致且非空。
+    1) 临时集合模式（默认）：自建与生产同构（含 enable_dynamic_field=True）的集合、
+       插入含边界值的 JSON metadata，对比 get / query / 生产后端三种取数，最后删除临时集合。
+       仅证明客户端/服务端组合可行，切换前仍需 --collection 复验。
+    2) 只读模式（--collection NAME，切换的硬性前置）：不写入任何数据，
+       从既有集合抽样 id，对比 get 与 query 返回的 metadata 是否一致且非空。
 
 退出码：0 = direct_query 验证通过；2 = 未通过（保持 search_hydrate）；
         1 = 连接/前置条件失败，无法得出结论。
 
 示例：
     python tools/verify_query_backend.py --uri http://localhost:19530
+    # 切换前必须对目标集合做只读复验
     python tools/verify_query_backend.py --collection region_test --report report.json
 """
 
@@ -31,13 +35,14 @@ import json
 import logging
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.config import settings  # noqa: E402
+from app.core.query_backends import DirectQueryBackend, ID_QUERY_FIELDS  # noqa: E402
 
-OUTPUT_FIELDS = ["id", "file_id", "file_path", "text", "metadata", "created_at"]
+OUTPUT_FIELDS = ID_QUERY_FIELDS
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,8 +53,8 @@ def parse_args() -> argparse.Namespace:
                    help="临时集合模式使用的集合名")
     p.add_argument("--keep", action="store_true", help="保留临时集合（调试用）")
     p.add_argument("--dim", type=int, default=16, help="临时集合向量维度")
-    p.add_argument("--rows", type=int, default=1005,
-                   help="临时集合插入行数；需 > 999 才能验证旧方案候选上限")
+    p.add_argument("--rows", type=int, default=settings.MILVUS_HYDRATE_SEARCH_LIMIT + 6,
+                   help="临时集合插入行数；需 > MILVUS_HYDRATE_SEARCH_LIMIT 才能演示旧方案候选上限")
     p.add_argument("--partition", default=None, help="可选：额外验证分区限定查询")
     p.add_argument("--report", default=None, help="把结构化结论写入 JSON 文件")
     return p.parse_args()
@@ -71,10 +76,15 @@ def _same(a: Any, b: Any) -> bool:
 
 
 def _row_meta(i: int) -> Dict[str, Any]:
-    """覆盖嵌套对象、空字符串、数字、布尔、数组等 JSON 边界值。"""
+    """覆盖嵌套对象、中文键、长文本、数字、布尔、数组等真实 JSON 形态。"""
     return {
-        "content": f"答案-{i}",
+        "content": f"答案-{i}。" + "如果用户为跨账期停机，在接口数据的基础上加上业务说明。" * 20,
         "nested": {"level": i % 3, "tags": ["a", "b"]},
+        "归属地域": "全省" if i % 2 else "济南",
+        "一级分类": "个人业务",
+        "查询sql/接口": f"接口-YYSY_{i}",
+        "生效时间": 1787760000000 + i,
+        "attachment_exists": i % 2 == 0,
         "empty": "",
         "count": i,
         "flag": i % 2 == 0,
@@ -82,7 +92,7 @@ def _row_meta(i: int) -> Dict[str, Any]:
 
 
 def _vector(i: int, dim: int) -> List[float]:
-    """one-hot 向量：同余行相似度为 1，其余为 0，便于稳定复现 999 截断。"""
+    """one-hot 向量：同余行相似度为 1，其余为 0，便于稳定复现候选上限截断。"""
     return [1.0 if j == i % dim else 0.0 for j in range(dim)]
 
 
@@ -119,7 +129,8 @@ async def build_temp_collection(client, name: str, dim: int, rows: int) -> None:
         FieldSchema(name="embedding", dtype=DataType.FLOAT_VECTOR, dim=dim),
         FieldSchema(name="metadata", dtype=DataType.JSON),
         FieldSchema(name="created_at", dtype=DataType.INT64),
-    ], description="temporary collection for verify_query_backend.py")
+    ], description="temporary collection for verify_query_backend.py",
+       enable_dynamic_field=True)  # 与 DocumentSchemaManager.get_schema() 一致
 
     try:
         index_params = client.prepare_index_params()
@@ -169,7 +180,7 @@ async def build_temp_collection(client, name: str, dim: int, rows: int) -> None:
     await asyncio.sleep(1.0)
 
 
-async def verify_temp(client, gateway, args, report: Dict[str, Any]) -> None:
+async def verify_temp(client, backend, args, report: Dict[str, Any]) -> None:
     name = args.temp_collection
     if await client.has_collection(collection_name=name):
         raise RuntimeError(f"临时集合 {name} 已存在，请换 --temp-collection，避免误删数据")
@@ -178,30 +189,32 @@ async def verify_temp(client, gateway, args, report: Dict[str, Any]) -> None:
     await build_temp_collection(client, name, args.dim, args.rows)
     all_ids = list(range(1, args.rows + 1))
 
-    # 1) 演示 999 候选上限：用第 1 行的向量搜，limit=999
+    # 1) 演示 search_hydrate 候选上限：用第 1 行的向量搜
     from app.constants import build_search_params
+    limit = settings.MILVUS_HYDRATE_SEARCH_LIMIT
     missing_by_search: List[int] = []
     try:
         hits = await client.search(
             collection_name=name,
             data=[_vector(1, args.dim)],
             filter="",
-            limit=999,
+            limit=limit,
             output_fields=["id", "metadata"],
-            search_params=build_search_params(999),
+            search_params=build_search_params(limit),
         )
         hit_ids = {int(h["id"]) for h in (hits[0] if hits else [])}
         missing_by_search = sorted(set(all_ids) - hit_ids)
-        report["search_limit_999"] = len(hit_ids)
-        report["search_999_missed_ids"] = missing_by_search[:20]
-        report["search_999_missed_count"] = len(missing_by_search)
-        print(f"  [search limit=999] 命中 {len(hit_ids)} 条，漏掉 {len(missing_by_search)} 个 id "
-              f"（样例 {missing_by_search[:5]}）——这些正是 _hydrate_metadata 会静默回填为空的记录")
+        report["search_hydrate_limit"] = limit
+        report["search_hydrate_hits"] = len(hit_ids)
+        report["search_hydrate_missed_ids"] = missing_by_search[:20]
+        report["search_hydrate_missed_count"] = len(missing_by_search)
+        print(f"  [search limit={limit}] 命中 {len(hit_ids)} 条，漏掉 {len(missing_by_search)} 个 id "
+              f"（样例 {missing_by_search[:5]}）——这些正是 SearchHydrateBackend 会静默回填为空的记录")
     except Exception as e:
-        report["search_999_error"] = f"{type(e).__name__}: {e}"
-        print(f"  [search limit=999] 不可用（不影响 get/query 主结论）: {type(e).__name__}: {str(e)[:120]}")
+        report["search_hydrate_error"] = f"{type(e).__name__}: {e}"
+        print(f"  [search limit={limit}] 不可用（不影响 get/query 主结论）: {type(e).__name__}: {str(e)[:120]}")
 
-    # 2) 挑一组含「被 999 截断」的 id 做 get vs query 对比
+    # 2) 挑一组含「被候选上限截断」的 id 做 get vs query 对比
     targets = sorted(set(all_ids[:3] + missing_by_search[:3] + all_ids[-3:]))
     expected = {i: _row_meta(i) for i in targets}
     report["target_ids"] = targets
@@ -216,18 +229,18 @@ async def verify_temp(client, gateway, args, report: Dict[str, Any]) -> None:
     )
     query_ok = _check_rows(query_rows, expected, "query", report)
 
-    # 3) 走生产代码路径（MilvusGateway.query_by_filter）
-    prod_rows = await gateway.query_by_filter(collection_name=name, ids=[str(i) for i in targets])
+    # 3) 走生产代码路径（DirectQueryBackend）
+    prod_rows = await backend.fetch(ids=[str(i) for i in targets], collection=name, partition=None)
     prod_ok = _check_rows(prod_rows, expected, "gateway", report)
 
     report["get_ok"] = get_ok
     report["direct_query_ok"] = query_ok and prod_ok
 
     if args.partition:
-        await verify_partition(client, gateway, args, report, name)
+        await verify_partition(client, backend, args, report, name)
 
 
-async def verify_partition(client, gateway, args, report: Dict[str, Any], collection: str) -> None:
+async def verify_partition(client, backend, args, report: Dict[str, Any], collection: str) -> None:
     """验证 direct_query 的分区限定与原 get_qa_by_ids 的 region_num 语义一致。"""
     dim = args.dim
     pid = args.partition
@@ -241,8 +254,8 @@ async def verify_partition(client, gateway, args, report: Dict[str, Any], collec
             "embedding": _vector(i, dim), "metadata": _row_meta(i), "created_at": 1700000000000 + i,
         } for i in part_ids])
         await asyncio.sleep(1.0)
-        rows = await gateway.query_by_filter(
-            collection_name=collection, ids=[str(i) for i in part_ids], partition_name=pid,
+        rows = await backend.fetch(
+            ids=[str(i) for i in part_ids], collection=collection, partition=pid,
         )
         ok = {int(r["id"]) for r in rows} == set(part_ids) and all(
             _same(next(r for r in rows if int(r["id"]) == i).get("metadata"), _row_meta(i))
@@ -257,7 +270,7 @@ async def verify_partition(client, gateway, args, report: Dict[str, Any], collec
         print(f"  [partition {pid}] 验证异常（不影响主结论）: {e}")
 
 
-async def verify_readonly(client, gateway, args, report: Dict[str, Any]) -> None:
+async def verify_readonly(client, backend, args, report: Dict[str, Any]) -> None:
     """只读模式：抽样既有集合的 id，对比 get 与 query 的 metadata 是否一致且非空。"""
     name = args.collection
     sample = await client.query(
@@ -274,7 +287,7 @@ async def verify_readonly(client, gateway, args, report: Dict[str, Any]) -> None
         filter=f"id in [{', '.join(str(i) for i in ids)}]",
         output_fields=OUTPUT_FIELDS,
     )
-    prod_rows = await gateway.query_by_filter(collection_name=name, ids=[str(i) for i in ids])
+    prod_rows = await backend.fetch(ids=[str(i) for i in ids], collection=name, partition=None)
 
     def nonempty_usable(rows: List[Dict[str, Any]]) -> bool:
         if {int(r["id"]) for r in rows if "id" in r} != set(ids):
@@ -283,6 +296,14 @@ async def verify_readonly(client, gateway, args, report: Dict[str, Any]) -> None
                    for r in rows)
 
     get_ok, query_ok, prod_ok = nonempty_usable(get_rows), nonempty_usable(query_rows), nonempty_usable(prod_rows)
+
+    def null_metadata_ids(rows: List[Dict[str, Any]]) -> List[int]:
+        return [int(r["id"]) for r in rows if "id" in r and not _metadata(r.get("metadata"))]
+
+    report["query_null_metadata_ids"] = null_metadata_ids(query_rows)[:20]
+    report["query_null_metadata_count"] = len(null_metadata_ids(query_rows))
+    report["gateway_null_metadata_ids"] = null_metadata_ids(prod_rows)[:20]
+    report["gateway_null_metadata_count"] = len(null_metadata_ids(prod_rows))
     agree = all(
         _same(next((r for r in query_rows if int(r.get("id", -1)) == i), {}).get("metadata"),
               r.get("metadata"))
@@ -296,6 +317,10 @@ async def verify_readonly(client, gateway, args, report: Dict[str, Any]) -> None
     report["direct_query_ok"] = query_ok and prod_ok and (agree or not get_ok)
     print(f"  抽样 {len(ids)} 条：get 可用={get_ok}，query 可用={query_ok}，"
           f"生产网关可用={prod_ok}，两者 metadata 一致={agree}")
+    if report["query_null_metadata_count"]:
+        print(f"  ⚠ query 有 {report['query_null_metadata_count']} 条返回 null metadata"
+              f"（样例 id: {report['query_null_metadata_ids'][:5]}）——"
+              f"这个集合不能切 direct_query")
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -306,11 +331,14 @@ async def run(args: argparse.Namespace) -> int:
     settings.MILVUS_URI = args.uri
     gateway = MilvusGateway()
     client = gateway  # MilvusGateway 继承 AsyncMilvusClient，可直接调用 SDK 方法
+    # 刻意不注入 fallback：验证要观测裸 query 的真实行为，兜底会掩盖 null metadata
+    backend = DirectQueryBackend(gateway)
     report: Dict[str, Any] = {
         "uri": args.uri,
         "mode": "readonly" if args.collection else "temp",
         "collection": args.collection or args.temp_collection,
         "pymilvus_version": None,
+        "switch_ready": False,
     }
     try:
         import pymilvus
@@ -327,22 +355,31 @@ async def run(args: argparse.Namespace) -> int:
         if args.collection:
             if args.collection not in cols:
                 raise RuntimeError(f"集合 {args.collection} 不存在")
-            await verify_readonly(client, gateway, args, report)
+            await verify_readonly(client, backend, args, report)
         else:
             created = True
-            await verify_temp(client, gateway, args, report)
+            await verify_temp(client, backend, args, report)
 
         ok = bool(report.get("direct_query_ok"))
         report["recommended_backend"] = "direct_query" if ok else "search_hydrate"
+        report["switch_ready"] = bool(ok and args.collection)
         print("\n结论：")
+        print(f"  验证模式: {report['mode']}（集合: {report['collection']}）")
         print(f"  get 完整取回 JSON：{'是' if report.get('get_ok') else '否'}")
-        print(f"  query(filter=id in [...]) 完整取回 JSON（含生产网关）：{'是' if ok else '否'}")
-        if ok:
-            print("  => 可设置 MILVUS_QUERY_BACKEND=direct_query，"
-                  "并在确认稳定后删除 VectorService._hydrate_metadata 及 search_hydrate 分支。")
+        print(f"  query(filter=id in [...]) 完整取回 JSON（含生产后端）：{'是' if ok else '否'}")
+        if ok and args.collection is None:
+            print("  ⚠ 临时集合模式只能证明客户端/服务端组合可行，不能外推到既有业务集合。")
+            print("    => 切换前必须执行只读模式复验：")
+            print(f"       python tools/verify_query_backend.py --uri {args.uri} "
+                  f"--collection <目标集合> --report readonly.json")
+            print("    复验通过（退出码 0 且 switch_ready=true）后才可设置 "
+                  "MILVUS_QUERY_BACKEND=direct_query。")
+        elif ok:
+            print("  => 目标集合只读复验通过，可设置 MILVUS_QUERY_BACKEND=direct_query；"
+                  "确认稳定后再删除 SearchHydrateBackend 与 fallback 分支。")
         else:
-            print("  => 保持 MILVUS_QUERY_BACKEND=search_hydrate（当前默认值），"
-                  "先升级/核对 Milvus 与 pymilvus 版本后再验证。")
+            print("  => 保持 MILVUS_QUERY_BACKEND=search_hydrate（当前默认值）；"
+                  "不要切换，先核对 Milvus / pymilvus 版本与集合数据形态。")
         if args.report:
             with open(args.report, "w", encoding="utf-8") as f:
                 json.dump(report, f, ensure_ascii=False, indent=2)

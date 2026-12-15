@@ -7,8 +7,8 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
 from app.config import settings
-from app.dependencies import get_embedding, get_milvus, get_minio
 from app.constants import DEGRADED, HEALTHY, UNHEALTHY
+from app.dependencies import get_embedding, get_milvus, get_minio
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -42,7 +42,7 @@ async def health_check(
             "services": services,
         }
     except Exception as e:
-        logger.error(f"Health check failed: {e}")
+        logger.error("Health check failed: %s", e)
         return JSONResponse(
             status_code=503,
             content={"status": UNHEALTHY, "service": settings.APP_TITLE, "error": str(e)},
@@ -51,7 +51,7 @@ async def health_check(
 
 @router.get("/")
 async def root():
-    # endpoints 中的路径提示，实际业务路由见 api/router.py
+    prefix = settings.API_PREFIX
     return {
         "service": settings.APP_TITLE,
         "version": settings.APP_VERSION,
@@ -61,9 +61,9 @@ async def root():
         "endpoints": {
             "docs": "/docs",
             "health": "/health",
-            "milvus_stats": "/milvus/stats",
-            "upload_excel": f"{settings.API_PREFIX}/upload/excel",
-            "semantic_search": f"{settings.API_PREFIX}/search/",
-            "file_management": f"{settings.API_PREFIX}/files/",
+            "upload_excel": f"{prefix}/hybrid_op/document_op/document_upload",
+            "semantic_search": f"{prefix}/milvus_op/vectors/semantic_search",
+            "collections": f"{prefix}/milvus_op/collections/",
+            "files": f"{prefix}/minio_op/files/",
         },
     }

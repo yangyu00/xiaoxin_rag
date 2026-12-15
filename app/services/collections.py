@@ -1,5 +1,6 @@
 """Milvus 集合 / 分区的业务服务，以及业务集合的 Schema 定义。"""
 
+import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -54,9 +55,9 @@ class CollectionService:
         """启动时按业务 Schema 创建/加载集合，并确保默认分区存在。"""
         collections = settings.MILVUS_COLLECTION_NAMES
         partitions = settings.MILVUS_PARTITION_NAMES
-        logger.info(f"Initializing business collections: {collections}")
+        logger.info("Initializing business collections: %s", collections)
         if partitions:
-            logger.info(f"Ensuring default partitions exist: {partitions}")
+            logger.info("Ensuring default partitions exist: %s", partitions)
 
         existing = await self.milvus.list_collections()
         schema = DocumentSchemaManager.get_schema(settings.MILVUS_VECTOR_DIMENSION)
@@ -64,23 +65,19 @@ class CollectionService:
 
         for name in collections:
             if name in existing:
-                logger.info(f"Collection '{name}' already exists. Skipping creation.")
+                logger.info("Collection '%s' already exists. Skipping creation.", name)
             else:
-                logger.info(f"Creating new business collection: '{name}' with custom schema...")
-                try:
-                    await self.milvus.create_collection(
-                        collection_name=name, schema=schema, index_params=index_params
-                    )
-                    logger.info(f"Collection '{name}' created successfully.")
-                except Exception as e:
-                    logger.error(f"Failed to create collection '{name}': {e}")
-                    raise
+                logger.info("Creating new business collection: '%s' with custom schema...", name)
+                await self.milvus.create_collection(
+                    collection_name=name, schema=schema, index_params=index_params
+                )
+                logger.info("Collection '%s' created successfully.", name)
 
             try:
                 await self.milvus.load_collection(name)
-                logger.info(f"Collection '{name}' loaded into memory.")
+                logger.info("Collection '%s' loaded into memory.", name)
             except Exception as e:
-                logger.warning(f"Could not load collection '{name}' immediately: {e}")
+                logger.warning("Could not load collection '%s' immediately: %s", name, e)
 
             if partitions:
                 await self._ensure_partitions_exist(name, partitions)
@@ -88,15 +85,18 @@ class CollectionService:
     async def _ensure_partitions_exist(self, collection_name: str, partition_names: List[str]) -> None:
         try:
             existing = await self.milvus.list_partitions(collection_name)
+            missing = [name for name in partition_names if name not in existing]
             for name in partition_names:
                 if name in existing:
-                    logger.debug(f"Partition '{name}' in collection '{collection_name}' already exists.")
-                else:
-                    logger.info(f"Creating partition '{name}' in collection '{collection_name}'...")
-                    await self.milvus.create_partition(collection_name=collection_name, partition_name=name)
-                    logger.info(f"Partition '{name}' created successfully.")
+                    logger.debug("Partition '%s' in collection '%s' already exists.", name, collection_name)
+            await asyncio.gather(*(
+                self.milvus.create_partition(collection_name=collection_name, partition_name=name)
+                for name in missing
+            ))
+            if missing:
+                logger.info("Created partitions %s in collection '%s'.", missing, collection_name)
         except Exception as e:
-            logger.error(f"Failed to ensure partitions for collection '{collection_name}': {e}")
+            logger.error("Failed to ensure partitions for collection '%s': %s", collection_name, e)
 
     async def list_collections(self) -> List[str]:
         return await self.milvus.list_collections()
@@ -164,12 +164,13 @@ class CollectionService:
                 collection_name=collection_name, schema=schema, index_params=index_params
             )
         except Exception as e:
-            raise UpstreamError(f"Failed to create collection: {e}")
+            raise UpstreamError(f"Failed to create collection: {e}") from e
 
         try:
             await self.milvus.load_collection(collection_name)
         except Exception as load_err:
-            logger.warning(f"Collection '{collection_name}' created but failed to load immediately: {load_err}")
+            logger.warning("Collection '%s' created but failed to load immediately: %s",
+                           collection_name, load_err)
 
         return {
             "message": f"Collection '{collection_name}' created successfully with custom schema.",
@@ -199,94 +200,82 @@ class CollectionService:
             )
             return {"status": "success", "message": f"Partition '{partition_name}' deleted."}
         except Exception as e:
-            raise UpstreamError(f"An unexpected error occurred: {e}")
+            raise UpstreamError(f"An unexpected error occurred: {e}") from e
 
     async def get_collection_or_partition_stats(self, collection_name: str,
                                                 partition_name: Optional[str] = None) -> Dict[str, Any]:
-        try:
-            if collection_name not in await self.milvus.list_collections():
-                raise NotFoundError(f"Collection '{collection_name}' not found")
+        if collection_name not in await self.milvus.list_collections():
+            raise NotFoundError(f"Collection '{collection_name}' not found")
 
-            if partition_name:
-                if not await self.milvus.has_partition(collection_name, partition_name):
-                    raise NotFoundError(f"Partition '{partition_name}' not found")
-                stats = await self.milvus.get_partition_stats(collection_name, partition_name)
-                return {
-                    "exists": True,
-                    "type": "partition",
-                    "collection_name": collection_name,
-                    "partition_name": partition_name,
-                    "statistics": stats,
-                }
-
-            description = await self.milvus.describe_collection(collection_name)
-            stats = await self.milvus.get_collection_stats(collection_name)
+        if partition_name:
+            if not await self.milvus.has_partition(collection_name, partition_name):
+                raise NotFoundError(f"Partition '{partition_name}' not found")
+            stats = await self.milvus.get_partition_stats(collection_name, partition_name)
             return {
                 "exists": True,
-                "type": "collection",
+                "type": "partition",
                 "collection_name": collection_name,
-                "description": description,
+                "partition_name": partition_name,
                 "statistics": stats,
             }
-        except NotFoundError:
-            raise
-        except Exception as e:
-            raise BadRequestError(str(e))
+
+        description = await self.milvus.describe_collection(collection_name)
+        stats = await self.milvus.get_collection_stats(collection_name)
+        return {
+            "exists": True,
+            "type": "collection",
+            "collection_name": collection_name,
+            "description": description,
+            "statistics": stats,
+        }
 
     async def list_partitions(self, collection_name: str) -> List[str]:
-        try:
-            if collection_name not in await self.milvus.list_collections():
-                raise UpstreamError(f"Failed to list partitions: Collection '{collection_name}' not found")
-            return await self.milvus.list_partitions(collection_name)
-        except UpstreamError:
-            raise
-        except Exception as e:
-            raise UpstreamError(f"Failed to list partitions: {e}")
+        if collection_name not in await self.milvus.list_collections():
+            raise NotFoundError(f"Collection '{collection_name}' not found")
+        return await self.milvus.list_partitions(collection_name)
 
     async def query_collection_paginated(self, collection_name: str,
                                          partition_name: Optional[str] = None,
                                          page: int = 1, page_size: int = 100,
                                          output_fields: Optional[List[str]] = None,
-                                         expr: str = "") -> Dict[str, Any]:
-        try:
-            if not await self.milvus.has_collection(collection_name):
-                raise BadRequestError(f"Collection '{collection_name}' not found")
-            if partition_name and partition_name not in await self.milvus.list_partitions(collection_name):
-                raise BadRequestError(
-                    f"Partition '{partition_name}' not found in collection '{collection_name}'"
-                )
-
-            results = await query_page(
-                collection_name=collection_name,
-                partition_name=partition_name,
-                page=page,
-                page_size=page_size,
-                output_fields=output_fields or [],
-                expr=expr,
+                                         expr: str = "",
+                                         include_total: bool = True) -> Dict[str, Any]:
+        """分页查询；``include_total`` 关闭时不再触发 stats 往返，且与查询并行取总数。"""
+        if not await self.milvus.has_collection(collection_name):
+            raise BadRequestError(f"Collection '{collection_name}' not found")
+        if partition_name and partition_name not in await self.milvus.list_partitions(collection_name):
+            raise BadRequestError(
+                f"Partition '{partition_name}' not found in collection '{collection_name}'"
             )
 
-            total_count = None
+        query_task = asyncio.create_task(query_page(
+            collection_name=collection_name,
+            partition_name=partition_name,
+            page=page,
+            page_size=page_size,
+            output_fields=output_fields or [],
+            expr=expr,
+        ))
+        total_count = None
+        if include_total:
             try:
                 stats = await self.get_collection_or_partition_stats(collection_name, partition_name)
                 total_count = int(stats.get("statistics", {}).get("row_count", "0"))
             except Exception as stat_err:
-                logger.warning(f"Failed to get total count for pagination: {stat_err}")
+                logger.warning("Failed to get total count for pagination: %s", stat_err)
+        results = await query_task
 
-            has_next = len(results) == page_size
-            if not has_next:
-                calculated_total = (page - 1) * page_size + len(results)
-                if total_count is None or calculated_total > total_count:
-                    total_count = calculated_total
+        has_next = len(results) == page_size
+        if include_total and not has_next:
+            calculated_total = (page - 1) * page_size + len(results)
+            if total_count is None or calculated_total > total_count:
+                total_count = calculated_total
 
-            return {
-                "data": results,
-                "page": page,
-                "page_size": page_size,
-                "has_next": has_next,
-                "total_count": total_count,
-                "partition": partition_name,
-            }
-        except BadRequestError:
-            raise
-        except Exception as e:
-            raise UpstreamError(f"Query failed: {e}")
+        return {
+            "data": results,
+            "page": page,
+            "page_size": page_size,
+            "has_next": has_next,
+            "total_count": total_count,
+            "partition": partition_name,
+        }

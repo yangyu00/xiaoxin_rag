@@ -42,6 +42,7 @@ class QueryRequest(BaseModel):
     page_size: int = Field(100, ge=1, le=1000, description="Items per page (max 1000)")
     output_fields: Optional[List[str]] = Field(None, description="Fields to return, e.g. ['id', 'text', 'metadata']")
     expr: Optional[str] = Field("", description="Filter expression, e.g. \"file_id == '123'\"")
+    include_total: bool = Field(True, description="是否额外查询统计信息以返回 total_count；设为 false 可省掉该往返")
 
 
 class QueryResponse(BaseModel):

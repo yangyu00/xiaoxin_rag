@@ -21,9 +21,9 @@ class BucketService:
 
     async def initialize_business_bucket(self) -> None:
         bucket = settings.MINIO_BUCKET_NAME
-        logger.info(f"Initializing business bucket: {bucket}")
+        logger.info("Initializing business bucket: %s", bucket)
         await self.minio.ensure_bucket_exists(bucket)
-        logger.info(f"Business bucket '{bucket}' is ready.")
+        logger.info("Business bucket '%s' is ready.", bucket)
 
     async def list_buckets(self) -> List[BucketInfo]:
         return await self.minio.list_buckets()

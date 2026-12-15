@@ -1,19 +1,26 @@
 """上传任务状态（进程内内存）与后台处理编排。
 
-状态由 UploadTaskStore 集中持有，按同一组方法读写。
+状态由 UploadTaskStore 集中持有，按同一组方法读写；终态任务按时间有界淘汰。
 """
 
+import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from app.config import settings
 from app.errors import NotFoundError
 from app.schemas.documents import UploadStatusEnum
 from app.services.documents import DocumentService
 
+logger = logging.getLogger(__name__)
+
+TERMINAL_STATUSES = frozenset({UploadStatusEnum.COMPLETED, UploadStatusEnum.FAILED})
+
 
 class UploadTaskStore:
-    def __init__(self):
+    def __init__(self, max_size: int = settings.TASK_STORE_MAX_SIZE):
         self._tasks: Dict[str, Dict[str, Any]] = {}
+        self._max_size = max_size
 
     def create(self, file_id: str, filename: str) -> None:
         self._tasks[file_id] = {
@@ -25,6 +32,7 @@ class UploadTaskStore:
             "result": None,
             "error": None,
         }
+        self._prune()
 
     def update(self, file_id: str, **changes: Any) -> None:
         self._tasks[file_id].update(changes)
@@ -57,6 +65,20 @@ class UploadTaskStore:
             ],
         }
 
+    def _prune(self) -> None:
+        """只淘汰最旧的终态任务，进行中任务永不淘汰；因此条目数有软上限。"""
+        excess = len(self._tasks) - self._max_size
+        if excess <= 0:
+            return
+        terminal = sorted(
+            (info["created_at"], fid)
+            for fid, info in self._tasks.items()
+            if info["status"] in TERMINAL_STATUSES
+        )
+        for _, fid in terminal[:excess]:
+            del self._tasks[fid]
+        logger.debug("Pruned %s terminal upload tasks", min(excess, len(terminal)))
+
 
 async def run_excel_upload_task(
         *,
@@ -72,7 +94,10 @@ async def run_excel_upload_task(
         partition_name: Optional[str],
         bucket_name: Optional[str],
 ) -> None:
-    """后台任务：执行解析 / 向量化 / 入库，并把结果写回任务状态。"""
+    """后台任务：执行解析 / 向量化 / 入库，并把结果写回任务状态。
+
+    服务层以异常表达失败，这里集中翻译成 FAILED 状态，不再解析 ``success`` 字段。
+    """
     try:
         store.update(file_id, status=UploadStatusEnum.PROCESSING,
                      message="Parsing Excel and generating embeddings...", progress=30)
@@ -88,17 +113,14 @@ async def run_excel_upload_task(
             description=description,
             tags=tags,
         )
-
-        if result["success"]:
-            store.update(file_id, status=UploadStatusEnum.COMPLETED, progress=100,
-                         message=result["message"], result={
-                             "minio_path": result["minio_path"],
-                             "rows_processed": result["rows_processed"],
-                             "vectors_created": result["vectors_created"],
-                         })
-        else:
-            store.update(file_id, status=UploadStatusEnum.FAILED, progress=0,
-                         message="Processing failed", error=result.get("error", "Unknown error"))
     except Exception as e:
+        logger.error("[%s] Background upload task failed: %s", file_id, e)
         store.update(file_id, status=UploadStatusEnum.FAILED, progress=0,
-                     message="System error in background task", error=str(e))
+                     message="Processing failed", error=str(e))
+    else:
+        store.update(file_id, status=UploadStatusEnum.COMPLETED, progress=100,
+                     message=result["message"], result={
+                         "minio_path": result["minio_path"],
+                         "rows_processed": result["rows_processed"],
+                         "vectors_created": result["vectors_created"],
+                     })

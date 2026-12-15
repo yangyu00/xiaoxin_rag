@@ -4,7 +4,6 @@
 """
 
 import logging
-import traceback
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -49,7 +48,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
-        logger.error(f"Validation error: {exc}")
+        logger.error("Validation error: %s", exc)
         return JSONResponse(
             status_code=400,
             content={"detail": exc.errors(), "body": exc.body},
@@ -57,7 +56,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException):
-        logger.error(f"HTTP error {exc.status_code}: {exc.detail}")
+        logger.error("HTTP error %s: %s", exc.status_code, exc.detail)
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.detail},
@@ -65,8 +64,8 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def general_exception_handler(request: Request, exc: Exception):
-        logger.error(f"Unhandled exception: {exc}\n{traceback.format_exc()}")
+        logger.exception("Unhandled exception: %s", exc)
         return JSONResponse(
             status_code=500,
-            content={"detail": "Internal server error", "error": str(exc)},
+            content={"detail": "Internal server error"},
         )

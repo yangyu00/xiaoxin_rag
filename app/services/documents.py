@@ -1,10 +1,8 @@
-"""文档业务服务：MinIO 文件检索、文件与向量联动删除、Excel 导入流水线。
-
-"""
+"""文档业务服务：MinIO 文件检索、文件与向量联动删除、Excel 导入流水线。"""
 
 import asyncio
 import logging
-import traceback
+from itertools import chain
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
@@ -13,6 +11,7 @@ from app.core.embeddings import EmbeddingClient
 from app.core.milvus_client import MilvusGateway
 from app.core.minio_client import AsyncMinioClient
 from app.errors import BadRequestError
+from app.utils.chunks import iter_chunks
 from app.utils.excel import parse_knowledge_sheet
 from app.utils.ids import current_timestamp_ms, generate_vector_id
 
@@ -46,29 +45,24 @@ class DocumentService:
         if not filename_query:
             return []
 
-        try:
-            objects = await self.minio.list_files(
-                prefix=f"{self._root_prefix()}/",
-                bucket_name=effective_bucket,
-                recursive=True,
-            )
-        except Exception as e:
-            logger.error(f"Failed to search files in MinIO with query '{filename_query}': {e}")
-            raise
+        objects = await self.minio.list_files(
+            prefix=f"{self._root_prefix()}/",
+            bucket_name=effective_bucket,
+            recursive=True,
+        )
 
+        needle = filename_query.lower()
+        root = self._root_prefix()
         matched = []
         for obj in objects:
             filename = obj.name.split("/")[-1]
-            if filename_query.lower() not in filename.lower():
+            if needle not in filename.lower():
                 continue
-
             file_id = "unknown"
-            root = self._root_prefix()
             if obj.name.startswith(root + "/"):
                 parts = obj.name[len(root) + 1:].split("/")
                 if parts:
                     file_id = parts[0]
-
             matched.append({
                 "file_id": file_id,
                 "filename": filename,
@@ -85,18 +79,18 @@ class DocumentService:
             prefix=prefix, bucket_name=effective_bucket, recursive=True
         )
         if not objects:
-            logger.warning(f"[{file_id}] No objects found in MinIO with prefix {prefix}.")
+            logger.warning("[%s] No objects found in MinIO with prefix %s.", file_id, prefix)
             return True
 
         deleted = await self.minio.delete_files(
             filenames=[obj.name for obj in objects], bucket_name=effective_bucket
         )
-        logger.info(f"[{file_id}] Successfully deleted {deleted}/{len(objects)} objects from MinIO.")
+        logger.info("[%s] Successfully deleted %s/%s objects from MinIO.", file_id, deleted, len(objects))
         return deleted == len(objects)
 
     async def _delete_milvus_vectors(self, file_id: str, target_collection: str) -> bool:
         if not await self.milvus.has_collection(target_collection):
-            logger.warning(f"Collection {target_collection} does not exist, skipping Milvus deletion.")
+            logger.warning("Collection %s does not exist, skipping Milvus deletion.", target_collection)
             return True
 
         res = await self.milvus.delete(
@@ -104,9 +98,11 @@ class DocumentService:
         )
         delete_count = res.get("delete_count", 0)
         if delete_count > 0:
-            logger.info(f"[{file_id}] Deleted {delete_count} vectors from Milvus collection {target_collection}.")
+            logger.info("[%s] Deleted %s vectors from Milvus collection %s.",
+                        file_id, delete_count, target_collection)
         else:
-            logger.warning(f"[{file_id}] No vectors found to delete in Milvus collection {target_collection}.")
+            logger.warning("[%s] No vectors found to delete in Milvus collection %s.",
+                           file_id, target_collection)
         return True
 
     async def delete_file_and_vectors(self, file_id: str, bucket_name: Optional[str] = None,
@@ -125,11 +121,38 @@ class DocumentService:
         result: Dict[str, bool] = {}
         for key, outcome in zip(("minio_deleted", "milvus_deleted"), outcomes):
             if isinstance(outcome, Exception):
-                logger.error(f"[{file_id}] Critical error during deletion process ({key}): {outcome}")
+                logger.error("[%s] Critical error during deletion process (%s): %s", file_id, key, outcome)
                 result[key] = False
             else:
                 result[key] = outcome
         return result
+
+    async def _prepare_destination(self, collection: str, partition_name: Optional[str],
+                                   region_num: Optional[str]) -> Optional[str]:
+        """只在流水线开始前做一次集合/分区检查与创建。"""
+        if not await self.milvus.has_collection(collection):
+            raise ValueError(f"Collection {collection} does not exist.")
+        partition = partition_name or (f"region{region_num}" if region_num else None)
+        if partition and not await self.milvus.has_partition(collection, partition):
+            await self.milvus.create_partition(collection, partition)
+            logger.info("Partition %s created in %s.", partition, collection)
+        return partition
+
+    async def _rollback(self, file_id: str, minio_path: str, effective_bucket: str,
+                        collection: str, vectors_created: int) -> None:
+        """失败时清理已归档文件与已写入的分块向量，避免留下半成品数据。"""
+        if minio_path:
+            try:
+                await self.minio.delete_file(minio_path, effective_bucket)
+                logger.warning("[%s] Cleaned up partial MinIO file: %s", file_id, minio_path)
+            except Exception as cleanup_err:
+                logger.error("[%s] Failed to cleanup MinIO file: %s", file_id, cleanup_err)
+        if vectors_created:
+            try:
+                await self._delete_milvus_vectors(file_id, collection)
+                logger.warning("[%s] Cleaned up %s inserted vectors.", file_id, vectors_created)
+            except Exception as cleanup_err:
+                logger.error("[%s] Failed to cleanup inserted vectors: %s", file_id, cleanup_err)
 
     async def upload_and_process_excel(
             self,
@@ -143,39 +166,41 @@ class DocumentService:
             description: Optional[str] = None,
             tags: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """归档原始文件 → 解析知识表 → 批量向量化 → 写入 Milvus。失败时回滚已归档文件。"""
+        """归档原始文件 → 惰性解析知识表 → 分块向量化/入库 → 返回结果。
+
+        失败时回滚已归档文件与已写入向量，并抛出异常；不再用 ``success`` 字段表达错误。
+        """
         minio_path = ""
         rows_processed = 0
         vectors_created = 0
         effective_bucket = bucket_name or settings.MINIO_BUCKET_NAME
         collection = collection_name or settings.MILVUS_DEFAULT_COLLECTION
         if not collection_name:
-            logger.info(f"[{file_id}] Collection name not specified, using default: {collection}")
+            logger.info("[%s] Collection name not specified, using default: %s", file_id, collection)
 
         try:
             # 1. 归档原始文件
             minio_path = self.object_path(file_id, filename)
-            logger.info(f"[{file_id}] Uploading raw file to MinIO: {filename}")
+            logger.info("[%s] Uploading raw file to MinIO: %s", file_id, filename)
             await self.minio.upload_file(
                 file_data=file_content,
                 filename=minio_path,
                 bucket_name=effective_bucket,
                 content_type=EXCEL_CONTENT_TYPE,
             )
-            logger.info(f"[{file_id}] File successfully stored at: {minio_path}")
+            logger.info("[%s] File successfully stored at: %s", file_id, minio_path)
 
-            # 2. 解析知识表
-            logger.info(f"[{file_id}] Parsing Excel content...")
+            # 2. 解析知识表（rows 为惰性生成器，消费方分块读取）
+            logger.info("[%s] Parsing Excel content...", file_id)
             try:
                 sheet = await asyncio.to_thread(parse_knowledge_sheet, file_content)
             except Exception as parse_err:
-                raise ValueError(f"Failed to parse Excel file: {parse_err}")
-            rows_processed = len(sheet.rows)
-            logger.info(f"[{file_id}] Parsed {rows_processed} valid rows from Excel.")
+                raise ValueError(f"Failed to parse Excel file: {parse_err}") from parse_err
 
-            if rows_processed == 0:
+            chunks = iter_chunks(sheet.rows, settings.EMBEDDING_INSERT_CHUNK_SIZE)
+            first_chunk = next(chunks, None)
+            if first_chunk is None:
                 return {
-                    "success": True,
                     "file_id": file_id,
                     "filename": filename,
                     "minio_path": minio_path,
@@ -184,22 +209,8 @@ class DocumentService:
                     "message": "File uploaded but no valid data rows found to process.",
                 }
 
-            # 3. 批量向量化
-            logger.info(f"[{file_id}] Generating embeddings for {rows_processed} rows...")
-            vectors = await self.embedding.get_embeddings_batch([row.text for row in sheet.rows])
-            if len(vectors) != rows_processed:
-                raise Exception(f"[{file_id}] Mismatch between rows and vectors.")
-
-            # 4. 写入 Milvus
-            logger.info(f"[{file_id}] Inserting {len(vectors)} vectors into Milvus...")
-            if not await self.milvus.has_collection(collection):
-                raise ValueError(f"Collection {collection} does not exist.")
-
-            partition = partition_name or (f"region{region_num}" if region_num else None)
-            if partition and not await self.milvus.has_partition(collection, partition):
-                await self.milvus.create_partition(collection, partition)
-                logger.info(f"[{file_id}] Partition {partition} created in {collection}.")
-
+            # 3. 目标检查只做一次
+            partition = await self._prepare_destination(collection, partition_name, region_num)
             created_at = current_timestamp_ms()
             base_metadata = {
                 "description": description or "",
@@ -207,29 +218,34 @@ class DocumentService:
                 "source_type": "excel",
                 "excel_columns": sheet.columns,
             }
-            entries = [
-                {
-                    "id": int(generate_vector_id()),
-                    "file_id": file_id,
-                    "file_path": minio_path,
-                    "text": row.text,
-                    "embedding": vector,
-                    "metadata": {**base_metadata, **row.metadata},
-                    "created_at": created_at,
-                }
-                for row, vector in zip(sheet.rows, vectors)
-            ]
 
-            res = await self.milvus.insert(
-                collection_name=collection, data=entries, partition_name=partition
-            )
-            ids = res.get("ids", [])
-            vectors_created = len(ids)
-            logger.info(f"[{file_id}] Successfully inserted {vectors_created} vectors into {collection} "
-                        f"(partition: {partition}), IDs: {ids[:5]}...")
+            # 4. 分块流水线：一块算完即入库，峰值内存与在途请求都有上界
+            for chunk in chain([first_chunk], chunks):
+                vectors = await self.embedding.get_embeddings_batch([row.text for row in chunk])
+                if len(vectors) != len(chunk):
+                    raise ValueError(f"[{file_id}] Mismatch between rows and vectors.")
+                entries = [
+                    {
+                        "id": int(generate_vector_id()),
+                        "file_id": file_id,
+                        "file_path": minio_path,
+                        "text": row.text,
+                        "embedding": vector,
+                        "metadata": {**base_metadata, **row.metadata},
+                        "created_at": created_at,
+                    }
+                    for row, vector in zip(chunk, vectors)
+                ]
+                res = await self.milvus.insert(
+                    collection_name=collection, data=entries, partition_name=partition
+                )
+                ids = res.get("ids", [])
+                vectors_created += len(ids)
+                rows_processed += len(chunk)
+                logger.info("[%s] Inserted %s vectors into %s (partition: %s), total rows: %s",
+                            file_id, len(ids), collection, partition, rows_processed)
 
             return {
-                "success": True,
                 "file_id": file_id,
                 "filename": filename,
                 "minio_path": minio_path,
@@ -241,20 +257,6 @@ class DocumentService:
             }
 
         except Exception as e:
-            error_msg = f"[{file_id}] Critical failure during processing: {e}\n{traceback.format_exc()}"
-            logger.error(error_msg)
-            if minio_path:
-                try:
-                    await self.minio.delete_file(minio_path, effective_bucket)
-                    logger.warning(f"[{file_id}] Cleaned up partial MinIO file: {minio_path}")
-                except Exception as cleanup_err:
-                    logger.error(f"[{file_id}] Failed to cleanup MinIO file: {cleanup_err}")
-            return {
-                "success": False,
-                "file_id": file_id,
-                "filename": filename,
-                "rows_processed": rows_processed,
-                "vectors_created": vectors_created,
-                "error": str(e),
-                "message": error_msg,
-            }
+            logger.exception("[%s] Critical failure during processing: %s", file_id, e)
+            await self._rollback(file_id, minio_path, effective_bucket, collection, vectors_created)
+            raise

@@ -7,17 +7,26 @@ import mimetypes
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from functools import partial
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from minio import Minio
 from minio.deleteobjects import DeleteObject
 from minio.error import S3Error
 
 from app.config import settings
-from app.errors import UpstreamError
+from app.errors import NotFoundError, UpstreamError
 from app.schemas.minio import BucketInfo, FileInfo, UploadResult
 
 logger = logging.getLogger(__name__)
+
+_MISSING_CODES = frozenset({"NoSuchKey", "NoSuchBucket", "NoSuchObject"})
+
+
+def map_s3_error(action: str, exc: S3Error) -> UpstreamError:
+    """把 SDK 错误统一映射成领域异常，避免每个方法各写一套 except 文案。"""
+    if getattr(exc, "code", None) in _MISSING_CODES:
+        return NotFoundError(f"{action} failed: {exc}")
+    return UpstreamError(f"{action} failed: {exc}")
 
 
 class AsyncMinioClient:
@@ -32,6 +41,9 @@ class AsyncMinioClient:
             region=settings.MINIO_REGION,
         )
         self.executor = ThreadPoolExecutor(max_workers=settings.THREAD_POOL_EXECUTOR_WORKERS)
+        # 进程内已确认存在的桶：批量上传不再为每个文件重复一次 bucket_exists 往返
+        self._ensured_buckets: Set[str] = set()
+        self._bucket_lock = asyncio.Lock()
 
     async def _run(self, func, *args, **kwargs):
         """用当前运行循环投递到线程池，避免缓存事件循环。"""
@@ -86,21 +98,41 @@ class AsyncMinioClient:
             delete_object_list=[DeleteObject(name) for name in names],
         ))
 
+    @staticmethod
+    def _close_response(response: Any) -> None:
+        """在线程内释放响应与连接，供流式与普通下载共用。"""
+        response.close()
+        response.release_conn()
+
     async def check_bucket_exists(self, bucket_name: str) -> bool:
         try:
             return await self._run(self.client.bucket_exists, bucket_name=bucket_name)
         except S3Error as e:
-            raise UpstreamError(f"Bucket operation failed: {e}")
+            raise map_s3_error("Bucket operation", e) from e
 
     async def ensure_bucket_exists(self, bucket_name: str) -> bool:
-        """True=原本已存在，False=新建。"""
-        try:
-            if await self._run(self.client.bucket_exists, bucket_name=bucket_name):
+        """True=原本已存在，False=新建；同一进程内只探测一次。"""
+        async with self._bucket_lock:
+            if bucket_name in self._ensured_buckets:
                 return True
-            await self._run(self.client.make_bucket, bucket_name=bucket_name)
-            return False
-        except S3Error as e:
-            raise UpstreamError(f"Bucket operation failed: {e}")
+            try:
+                if await self._run(self.client.bucket_exists, bucket_name=bucket_name):
+                    exists = True
+                else:
+                    await self._run(self.client.make_bucket, bucket_name=bucket_name)
+                    exists = False
+            except S3Error as e:
+                raise map_s3_error("Bucket operation", e) from e
+            self._ensured_buckets.add(bucket_name)
+            logger.debug("Bucket '%s' ensured (existed=%s)", bucket_name, exists)
+            return exists
+
+    def invalidate_bucket_cache(self, bucket_name: Optional[str] = None) -> None:
+        """桶被外部删除后显式失效缓存；不传参数则清空。"""
+        if bucket_name is None:
+            self._ensured_buckets.clear()
+        else:
+            self._ensured_buckets.discard(bucket_name)
 
     async def upload_file(
             self,
@@ -135,9 +167,10 @@ class AsyncMinioClient:
                 size=len(file_data),
             )
         except S3Error as e:
-            raise UpstreamError(f"Upload failed: {e}")
+            raise map_s3_error("Upload", e) from e
 
-    async def download_file_stream(self, filename: str, bucket_name: str, chunk_size: int = 8192):
+    async def download_file_stream(self, filename: str, bucket_name: str,
+                                   chunk_size: int = settings.MINIO_DOWNLOAD_CHUNK_SIZE):
         """返回 (异步块生成器, 响应头)，生成器结束时负责释放连接。"""
         response = None
         try:
@@ -153,27 +186,26 @@ class AsyncMinioClient:
                             break
                         yield chunk
                 finally:
-                    await self._run(response.close)
-                    await self._run(response.release_conn)
+                    await self._run(self._close_response, response)
 
             return chunk_generator(), response.headers
         except S3Error as e:
             if response:
-                await self._run(response.close)
-                await self._run(response.release_conn)
-            raise UpstreamError(f"Download failed: {e}")
+                await self._run(self._close_response, response)
+            raise map_s3_error("Download", e) from e
 
     async def download_file(self, filename: str, bucket_name: str) -> bytes:
+        response = None
         try:
             response = await self._run(
                 self.client.get_object, bucket_name=bucket_name, object_name=filename
             )
-            data = await self._run(response.read)
-            await self._run(response.close)
-            await self._run(response.release_conn)
-            return data
+            return await self._run(response.read)
         except S3Error as e:
-            raise UpstreamError(f"Download failed: {e}")
+            raise map_s3_error("Download", e) from e
+        finally:
+            if response:
+                await self._run(self._close_response, response)
 
     async def list_files(self, prefix: str = "", bucket_name: Optional[str] = None,
                          recursive: bool = True) -> List[FileInfo]:
@@ -184,7 +216,7 @@ class AsyncMinioClient:
                 self._collect_files, self.client, prefix, bucket_name, recursive
             )
         except S3Error as e:
-            raise UpstreamError(f"List files failed: {e}")
+            raise map_s3_error("List files", e) from e
 
     async def get_file_info(self, filename: str, bucket_name: str) -> FileInfo:
         try:
@@ -200,7 +232,7 @@ class AsyncMinioClient:
                 metadata=stat.metadata,
             )
         except S3Error as e:
-            raise UpstreamError(f"Get file info failed: {e}")
+            raise map_s3_error("Get file info", e) from e
 
     async def delete_file(self, filename: str, bucket_name: str) -> bool:
         try:
@@ -209,7 +241,7 @@ class AsyncMinioClient:
             )
             return True
         except S3Error as e:
-            raise UpstreamError(f"Delete failed: {e}")
+            raise map_s3_error("Delete", e) from e
 
     async def delete_files(self, filenames: List[str], bucket_name: str) -> int:
         """批量删除，返回成功删除的对象数（一次 remove_objects 往返）。"""
@@ -218,7 +250,7 @@ class AsyncMinioClient:
         try:
             errors = await self._run(self._remove_objects, self.client, bucket_name, filenames)
         except S3Error as e:
-            raise UpstreamError(f"Batch delete failed: {e}")
+            raise map_s3_error("Batch delete", e) from e
         for error in errors:
             logger.info("error occurred when deleting object, %s", error)
         return len(filenames) - len(errors)
@@ -233,25 +265,26 @@ class AsyncMinioClient:
                 expires=timedelta(seconds=expires_seconds),
             )
         except S3Error as e:
-            raise UpstreamError(f"Generate presigned URL failed: {e}")
+            raise map_s3_error("Generate presigned URL", e) from e
 
     async def list_buckets(self) -> List[BucketInfo]:
         try:
             return await self._run(self._collect_buckets, self.client)
         except S3Error as e:
-            raise UpstreamError(f"List buckets failed: {e}")
+            raise map_s3_error("List buckets", e) from e
 
     async def create_bucket(self, bucket_name: str) -> bool:
         try:
             await self._run(self.client.make_bucket, bucket_name=bucket_name)
-            return True
         except S3Error as e:
-            raise UpstreamError(f"Create bucket failed: {e}")
+            raise map_s3_error("Create bucket", e) from e
+        self._ensured_buckets.add(bucket_name)
+        return True
 
     async def delete_bucket(self, bucket_name: str, force: bool = False) -> bool:
         try:
             if not await self._run(self.client.bucket_exists, bucket_name=bucket_name):
-                raise UpstreamError(f"Bucket '{bucket_name}' does not exist")
+                raise NotFoundError(f"Bucket '{bucket_name}' does not exist")
 
             if not force:
                 if await self._run(self._has_objects, self.client, bucket_name):
@@ -263,11 +296,10 @@ class AsyncMinioClient:
                     logger.info("error occurred when deleting object, %s", error)
 
             await self._run(self.client.remove_bucket, bucket_name=bucket_name)
-            return True
-        except (UpstreamError, ValueError):
-            raise
         except S3Error as e:
-            raise UpstreamError(f"Delete bucket failed: {e}")
+            raise map_s3_error("Delete bucket", e) from e
+        self._ensured_buckets.discard(bucket_name)
+        return True
 
     async def health_check(self) -> Dict[str, Any]:
         try:
@@ -281,4 +313,5 @@ class AsyncMinioClient:
             return {"status": "unhealthy", "error": str(e)}
 
     async def close(self):
-        self.executor.shutdown(wait=True)
+        # shutdown(wait=True) 会阻塞，放到线程里避免卡住关闭中的事件循环
+        await asyncio.to_thread(self.executor.shutdown, wait=True)

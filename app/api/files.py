@@ -45,12 +45,12 @@ async def upload_multiple_files(
         bucket: Optional[str] = Query(None, description="存储桶名称"),
         service: FileService = Depends(get_file_service)
 ):
+    """批量上传文件，按请求顺序返回每个文件的结果（失败项带 error 字段）。"""
     if not files:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="未检测到任何上传文件。请确保请求中包含至少一个有效的文件。"
         )
-    """批量上传文件"""
     return await service.upload_multiple_files(files=files, bucket_name=bucket)
 
 

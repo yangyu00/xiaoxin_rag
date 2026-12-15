@@ -14,6 +14,7 @@ from app.core.embeddings import EmbeddingClient
 from app.core.milvus_client import MilvusGateway
 from app.core.minio_client import AsyncMinioClient
 from app.core.pagination import warmup as warmup_pagination
+from app.core.query_backends import build_id_query_backend
 from app.errors import register_exception_handlers
 from app.services.buckets import BucketService
 from app.services.collections import CollectionService
@@ -37,6 +38,9 @@ async def lifespan(app: FastAPI):
     app.state.minio = minio
     app.state.milvus = milvus
     app.state.embedding = embedding
+    app.state.id_query_backend = build_id_query_backend(
+        milvus, embedding, settings.MILVUS_QUERY_BACKEND
+    )
     app.state.tasks = UploadTaskStore()
 
     try:
@@ -61,7 +65,7 @@ async def lifespan(app: FastAPI):
         # 集合创建完成后再预热同步 ORM 的连接与加载，避免每次分页重复 load
         await warmup_pagination(settings.MILVUS_COLLECTION_NAMES)
     except Exception as e:
-        logger.warning(f"Service initialization warning: {e}")
+        logger.warning("Service initialization warning: %s", e)
 
     yield
 

@@ -3,7 +3,7 @@
 import io
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import pandas as pd
 
@@ -34,34 +34,33 @@ class ExcelRow:
 @dataclass
 class ExcelSheet:
     columns: List[str] = field(default_factory=list)
-    rows: List[ExcelRow] = field(default_factory=list)
+    # 惰性行：DataFrame 只读，由消费方在自己的线程里分块迭代，不再物化全部行
+    rows: Iterator[ExcelRow] = field(default_factory=lambda: iter(()))
 
 
-def parse_knowledge_sheet(content: bytes) -> ExcelSheet:
-    """解析上传的 Excel：以「*标准问题」列为向量化文本，其余列进 metadata。"""
-    df = pd.read_excel(io.BytesIO(content)).dropna(how="all").fillna("")
-    columns = list(df.columns)
-    sheet = ExcelSheet(columns=columns)
-
-    if EXCEL_STANDARD_QUESTION_COLUMN not in columns:
-        return sheet
-
-    for row in df.itertuples(index=False, name=None):
-        if all(str(value).strip() == "" for value in row):
-            continue
-
-        record = dict(zip(columns, row))
+def _iter_rows(df: pd.DataFrame, columns: List[str]) -> Iterator[ExcelRow]:
+    for values in df.itertuples(index=False, name=None):
+        record = dict(zip(columns, values))
         text = str(record[EXCEL_STANDARD_QUESTION_COLUMN]).strip()
         if not text:
             continue
-
         metadata = {
             ("content" if column == EXCEL_ANSWER_COLUMN else column): (
-                str(value) if value != "" else ""
+                "" if value == "" else str(value)
             )
             for column, value in record.items()
             if column != EXCEL_STANDARD_QUESTION_COLUMN
         }
-        sheet.rows.append(ExcelRow(text=text, metadata=metadata))
+        yield ExcelRow(text=text, metadata=metadata)
 
-    return sheet
+
+def parse_knowledge_sheet(content: bytes) -> ExcelSheet:
+    """解析上传的 Excel：以「*标准问题」列为向量化文本，其余列进 metadata。
+
+    返回惰性 ``rows``；调用方按需分块消费，避免把全部行与 metadata 同时堆在内存里。
+    """
+    df = pd.read_excel(io.BytesIO(content)).dropna(how="all").fillna("")
+    columns = list(df.columns)
+    if EXCEL_STANDARD_QUESTION_COLUMN not in columns:
+        return ExcelSheet(columns=columns)
+    return ExcelSheet(columns=columns, rows=_iter_rows(df, columns))

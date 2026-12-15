@@ -102,4 +102,5 @@ async def query_collection_data(
         page_size=request.page_size,
         output_fields=request.output_fields,
         expr=request.expr or "",
+        include_total=request.include_total,
     )

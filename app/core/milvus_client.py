@@ -2,7 +2,7 @@
 
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from pymilvus import AsyncMilvusClient
 
@@ -17,7 +17,7 @@ class MilvusGateway(AsyncMilvusClient):
 
     def __init__(self):
         super().__init__(uri=settings.MILVUS_URI)
-        logger.info(f"MyAsyncMilvusClient initialized and connected to {settings.MILVUS_URI}")
+        logger.info("MilvusGateway initialized and connected to %s", settings.MILVUS_URI)
 
     async def delete_by_ids(
             self,
@@ -38,79 +38,21 @@ class MilvusGateway(AsyncMilvusClient):
             deleted_count = res.get("delete_count", len(ids)) if isinstance(res, dict) else len(ids)
             return {"deleted_count": deleted_count, "ids": ids, "message": "Deletion successful"}
         except Exception as e:
-            logger.error(f"Failed to delete from {collection_name}: {e}")
-            raise UpstreamError(f"Delete operation failed: {e}")
-
-    async def query_by_ids(
-            self,
-            collection_name: str,
-            ids: list,
-            partition_name: Optional[str] = None,
-            output_fields: Optional[List[str]] = None,
-            timeout: Optional[float] = None,
-    ) -> List[Dict[str, Any]]:
-        if not ids:
-            return []
-        try:
-            return await super().get(
-                collection_name=collection_name,
-                ids=ids,
-                output_fields=output_fields or ["file_id", "file_path", "text", "metadata", "created_at"],
-                partition_name=partition_name,
-                timeout=timeout,
-            )
-        except Exception as e:
-            logger.error(f"Failed to query from {collection_name}: {e}")
-            raise UpstreamError(f"Query operation failed: {e}")
-
-    async def query_by_filter(
-            self,
-            collection_name: str,
-            ids: list,
-            partition_name: Optional[str] = None,
-            output_fields: Optional[List[str]] = None,
-            timeout: Optional[float] = None,
-    ) -> List[Dict[str, Any]]:
-        """按主键列表做一次标量查询，精确取回含 JSON 字段在内的所有字段。
-
-        与 query_by_ids(get) 的区别：走 query(filter=...) 而非 get(ids=...)，
-        用于绕开部分 pymilvus 版本 get 返回 JSON 字段不完整的问题。
-        id 强制转 int，既匹配 INT64 主键，也避免表达式注入。
-        """
-        if not ids:
-            return []
-        try:
-            int_ids = [int(i) for i in ids]
-        except (TypeError, ValueError) as e:
-            raise UpstreamError(f"Invalid id for query filter: {e}")
-
-        expr = f"id in [{', '.join(str(i) for i in int_ids)}]"
-        try:
-            return await super().query(
-                collection_name=collection_name,
-                filter=expr,
-                output_fields=output_fields or [
-                    "id", "file_id", "file_path", "text", "metadata", "created_at"
-                ],
-                partition_names=[partition_name] if partition_name else None,
-                timeout=timeout,
-            )
-        except Exception as e:
-            logger.error(f"Failed to query from {collection_name}: {e}")
-            raise UpstreamError(f"Query operation failed: {e}")
+            logger.error("Failed to delete from %s: %s", collection_name, e)
+            raise UpstreamError(f"Delete operation failed: {e}") from e
 
     async def health_check(self) -> Dict[str, Any]:
         try:
-            start_time = time.time()
+            start_time = time.perf_counter()
             collections = await self.list_collections()
             return {
                 "status": "healthy",
-                "response_time_ms": round((time.time() - start_time) * 1000, 2),
+                "response_time_ms": round((time.perf_counter() - start_time) * 1000, 2),
                 "collections_count": len(collections),
                 "uri": settings.MILVUS_URI,
             }
         except Exception as e:
-            logger.warning(f"Milvus health check failed: {e}")
+            logger.warning("Milvus health check failed: %s", e)
             return {"status": "unhealthy", "error": str(e)}
 
     async def close(self):
