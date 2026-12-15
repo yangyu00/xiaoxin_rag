@@ -2,6 +2,7 @@
 
 """
 
+import asyncio
 import logging
 import traceback
 from typing import Any, Dict, List, Optional
@@ -78,53 +79,57 @@ class DocumentService:
             })
         return matched
 
+    async def _delete_minio_objects(self, file_id: str, effective_bucket: str) -> bool:
+        prefix = self.file_prefix(file_id)
+        objects = await self.minio.list_files(
+            prefix=prefix, bucket_name=effective_bucket, recursive=True
+        )
+        if not objects:
+            logger.warning(f"[{file_id}] No objects found in MinIO with prefix {prefix}.")
+            return True
+
+        deleted = await self.minio.delete_files(
+            filenames=[obj.name for obj in objects], bucket_name=effective_bucket
+        )
+        logger.info(f"[{file_id}] Successfully deleted {deleted}/{len(objects)} objects from MinIO.")
+        return deleted == len(objects)
+
+    async def _delete_milvus_vectors(self, file_id: str, target_collection: str) -> bool:
+        if not await self.milvus.has_collection(target_collection):
+            logger.warning(f"Collection {target_collection} does not exist, skipping Milvus deletion.")
+            return True
+
+        res = await self.milvus.delete(
+            collection_name=target_collection, filter=f'file_id == "{file_id}"'
+        )
+        delete_count = res.get("delete_count", 0)
+        if delete_count > 0:
+            logger.info(f"[{file_id}] Deleted {delete_count} vectors from Milvus collection {target_collection}.")
+        else:
+            logger.warning(f"[{file_id}] No vectors found to delete in Milvus collection {target_collection}.")
+        return True
+
     async def delete_file_and_vectors(self, file_id: str, bucket_name: Optional[str] = None,
                                       collection_name: Optional[str] = None) -> Dict[str, bool]:
-        """按 file_id 清理 MinIO 前缀下对象与 Milvus 中匹配向量。"""
+        """按 file_id 清理 MinIO 前缀下对象与 Milvus 中匹配向量；两侧互不依赖，并行执行。"""
         effective_bucket = bucket_name or settings.MINIO_BUCKET_NAME
         target_collection = collection_name or settings.MILVUS_DEFAULT_COLLECTION
         if not effective_bucket:
             raise BadRequestError("Bucket name must be provided either explicitly or via settings.")
 
-        minio_deleted = False
-        milvus_deleted = False
-        prefix = self.file_prefix(file_id)
-
-        try:
-            objects = await self.minio.list_files(
-                prefix=prefix, bucket_name=effective_bucket, recursive=True
-            )
-            if objects:
-                deleted = 0
-                for obj in objects:
-                    try:
-                        await self.minio.delete_file(filename=obj.name, bucket_name=effective_bucket)
-                        deleted += 1
-                    except Exception as del_err:
-                        logger.error(f"Failed to delete specific object {obj.name}: {del_err}")
-                logger.info(f"[{file_id}] Successfully deleted {deleted}/{len(objects)} objects from MinIO.")
-                minio_deleted = deleted == len(objects)
+        outcomes = await asyncio.gather(
+            self._delete_minio_objects(file_id, effective_bucket),
+            self._delete_milvus_vectors(file_id, target_collection),
+            return_exceptions=True,
+        )
+        result: Dict[str, bool] = {}
+        for key, outcome in zip(("minio_deleted", "milvus_deleted"), outcomes):
+            if isinstance(outcome, Exception):
+                logger.error(f"[{file_id}] Critical error during deletion process ({key}): {outcome}")
+                result[key] = False
             else:
-                logger.warning(f"[{file_id}] No objects found in MinIO with prefix {prefix}.")
-                minio_deleted = True
-
-            if await self.milvus.has_collection(target_collection):
-                res = await self.milvus.delete(
-                    collection_name=target_collection, filter=f'file_id == "{file_id}"'
-                )
-                delete_count = res.get("delete_count", 0)
-                if delete_count > 0:
-                    logger.info(f"[{file_id}] Deleted {delete_count} vectors from Milvus collection {target_collection}.")
-                else:
-                    logger.warning(f"[{file_id}] No vectors found to delete in Milvus collection {target_collection}.")
-                milvus_deleted = True
-            else:
-                logger.warning(f"Collection {target_collection} does not exist, skipping Milvus deletion.")
-                milvus_deleted = True
-        except Exception as e:
-            logger.error(f"[{file_id}] Critical error during deletion process: {e}")
-
-        return {"minio_deleted": minio_deleted, "milvus_deleted": milvus_deleted}
+                result[key] = outcome
+        return result
 
     async def upload_and_process_excel(
             self,
@@ -162,7 +167,7 @@ class DocumentService:
             # 2. 解析知识表
             logger.info(f"[{file_id}] Parsing Excel content...")
             try:
-                sheet = parse_knowledge_sheet(file_content)
+                sheet = await asyncio.to_thread(parse_knowledge_sheet, file_content)
             except Exception as parse_err:
                 raise ValueError(f"Failed to parse Excel file: {parse_err}")
             rows_processed = len(sheet.rows)

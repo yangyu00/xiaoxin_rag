@@ -1,5 +1,6 @@
 """系统级接口：健康聚合与根路径。"""
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends
@@ -21,10 +22,17 @@ async def health_check(
 ):
     """健康检查端点"""
     try:
-        minio_health = await minio_client.health_check()
-        milvus_health = await milvus_client.health_check()
-        api_health = await embedding_api.health_check()
-        services = {"minio": minio_health, "milvus": milvus_health, "embedding_api": api_health}
+        checks = await asyncio.gather(
+            minio_client.health_check(),
+            milvus_client.health_check(),
+            embedding_api.health_check(),
+            return_exceptions=True,
+        )
+        # 任一探针自身抛错时沿用原来的 503 分支，保持外部契约不变
+        for result in checks:
+            if isinstance(result, BaseException):
+                raise result
+        services = dict(zip(("minio", "milvus", "embedding_api"), checks))
         all_healthy = all(item.get("status") == HEALTHY for item in services.values())
         return {
             "status": HEALTHY if all_healthy else DEGRADED,

@@ -38,6 +38,54 @@ class AsyncMinioClient:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self.executor, partial(func, *args, **kwargs))
 
+    @staticmethod
+    def _collect_files(client: Minio, prefix: str, bucket_name: str,
+                       recursive: bool) -> List[FileInfo]:
+        """在线程内消费 list_objects 的惰性分页生成器并完成模型转换。"""
+        return [
+            FileInfo(
+                name=obj.object_name,
+                size=obj.size,
+                last_modified=obj.last_modified,
+                etag=obj.etag,
+                is_dir=obj.is_dir,
+            )
+            for obj in client.list_objects(
+                bucket_name=bucket_name, prefix=prefix, recursive=recursive
+            )
+        ]
+
+    @staticmethod
+    def _collect_buckets(client: Minio) -> List[BucketInfo]:
+        """在线程内完成列举与模型转换。"""
+        return [
+            BucketInfo(name=b.name, creation_date=b.creation_date)
+            for b in client.list_buckets()
+        ]
+
+    @staticmethod
+    def _has_objects(client: Minio, bucket_name: str) -> bool:
+        """只判定是否非空，线程内短路消费，无需物化全量对象。"""
+        return any(
+            True for _ in client.list_objects(bucket_name=bucket_name, recursive=True)
+        )
+
+    @staticmethod
+    def _list_object_names(client: Minio, bucket_name: str) -> List[str]:
+        """一次性把对象名物化成列表，供后续批量删除复用。"""
+        return [
+            obj.object_name
+            for obj in client.list_objects(bucket_name=bucket_name, recursive=True)
+        ]
+
+    @staticmethod
+    def _remove_objects(client: Minio, bucket_name: str, names: List[str]) -> List[Any]:
+        """在线程内消费 remove_objects 的惰性错误生成器。"""
+        return list(client.remove_objects(
+            bucket_name=bucket_name,
+            delete_object_list=[DeleteObject(name) for name in names],
+        ))
+
     async def check_bucket_exists(self, bucket_name: str) -> bool:
         try:
             return await self._run(self.client.bucket_exists, bucket_name=bucket_name)
@@ -132,22 +180,9 @@ class AsyncMinioClient:
         if not bucket_name:
             raise ValueError("bucket_name must be provided by the business layer")
         try:
-            objects = await self._run(
-                self.client.list_objects,
-                bucket_name=bucket_name,
-                prefix=prefix,
-                recursive=recursive,
+            return await self._run(
+                self._collect_files, self.client, prefix, bucket_name, recursive
             )
-            return [
-                FileInfo(
-                    name=obj.object_name,
-                    size=obj.size,
-                    last_modified=obj.last_modified,
-                    etag=obj.etag,
-                    is_dir=obj.is_dir,
-                )
-                for obj in objects
-            ]
         except S3Error as e:
             raise UpstreamError(f"List files failed: {e}")
 
@@ -176,6 +211,18 @@ class AsyncMinioClient:
         except S3Error as e:
             raise UpstreamError(f"Delete failed: {e}")
 
+    async def delete_files(self, filenames: List[str], bucket_name: str) -> int:
+        """批量删除，返回成功删除的对象数（一次 remove_objects 往返）。"""
+        if not filenames:
+            return 0
+        try:
+            errors = await self._run(self._remove_objects, self.client, bucket_name, filenames)
+        except S3Error as e:
+            raise UpstreamError(f"Batch delete failed: {e}")
+        for error in errors:
+            logger.info("error occurred when deleting object, %s", error)
+        return len(filenames) - len(errors)
+
     async def get_presigned_url(self, filename: str, bucket_name: str,
                                 expires_seconds: int = 3600) -> str:
         try:
@@ -190,8 +237,7 @@ class AsyncMinioClient:
 
     async def list_buckets(self) -> List[BucketInfo]:
         try:
-            buckets = await self._run(self.client.list_buckets)
-            return [BucketInfo(name=b.name, creation_date=b.creation_date) for b in buckets]
+            return await self._run(self._collect_buckets, self.client)
         except S3Error as e:
             raise UpstreamError(f"List buckets failed: {e}")
 
@@ -208,22 +254,13 @@ class AsyncMinioClient:
                 raise UpstreamError(f"Bucket '{bucket_name}' does not exist")
 
             if not force:
-                objects = await self._run(
-                    self.client.list_objects, bucket_name=bucket_name, recursive=True
-                )
-                if any(True for _ in objects):
+                if await self._run(self._has_objects, self.client, bucket_name):
                     raise ValueError(f"Bucket '{bucket_name}' is not empty. Use force=True to delete.")
             else:
-                objects = await self._run(
-                    self.client.list_objects, bucket_name=bucket_name, recursive=True
-                )
-                errors = await self._run(
-                    self.client.remove_objects,
-                    bucket_name=bucket_name,
-                    delete_object_list=[DeleteObject(obj.object_name) for obj in objects],
-                )
+                names = await self._run(self._list_object_names, self.client, bucket_name)
+                errors = await self._run(self._remove_objects, self.client, bucket_name, names)
                 for error in errors:
-                    logger.info(f"error occurred when deleting object, {error}")
+                    logger.info("error occurred when deleting object, %s", error)
 
             await self._run(self.client.remove_bucket, bucket_name=bucket_name)
             return True

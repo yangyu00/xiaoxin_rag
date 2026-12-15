@@ -1,5 +1,6 @@
 """应用装配：生命周期、中间件、路由与全局异常处理。"""
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -12,6 +13,7 @@ from app.config import settings
 from app.core.embeddings import EmbeddingClient
 from app.core.milvus_client import MilvusGateway
 from app.core.minio_client import AsyncMinioClient
+from app.core.pagination import warmup as warmup_pagination
 from app.errors import register_exception_handlers
 from app.services.buckets import BucketService
 from app.services.collections import CollectionService
@@ -38,11 +40,26 @@ async def lifespan(app: FastAPI):
     app.state.tasks = UploadTaskStore()
 
     try:
-        logger.info(f"MinIO: {await minio.health_check()}")
-        logger.info(f"Milvus: {await milvus.health_check()}")
-        logger.info(f"Embedding API: {await embedding.health_check()}")
-        await BucketService(minio).initialize_business_bucket()
-        await CollectionService(milvus).initialize_collections()
+        checks = await asyncio.gather(
+            minio.health_check(),
+            milvus.health_check(),
+            embedding.health_check(),
+            return_exceptions=True,
+        )
+        for name, result in zip(("MinIO", "Milvus", "Embedding API"), checks):
+            logger.info("%s: %s", name, result)
+
+        init_results = await asyncio.gather(
+            BucketService(minio).initialize_business_bucket(),
+            CollectionService(milvus).initialize_collections(),
+            return_exceptions=True,
+        )
+        for result in init_results:
+            if isinstance(result, Exception):
+                logger.warning("Service initialization warning: %s", result)
+
+        # 集合创建完成后再预热同步 ORM 的连接与加载，避免每次分页重复 load
+        await warmup_pagination(settings.MILVUS_COLLECTION_NAMES)
     except Exception as e:
         logger.warning(f"Service initialization warning: {e}")
 

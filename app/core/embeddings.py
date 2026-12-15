@@ -26,21 +26,25 @@ class EmbeddingClient:
         self.model = settings.EMBEDDING_MODEL
         self.semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT_REQUESTS)
         self._session: Optional[aiohttp.ClientSession] = None
+        self._session_lock = asyncio.Lock()
 
     async def get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(
-                limit_per_host=settings.MAX_CONCURRENT_REQUESTS,
-                resolver=aiohttp.DefaultResolver(),
-                family=socket.AF_INET,
-                ttl_dns_cache=300,
-                use_dns_cache=True,
-                ssl=False,
-            )
-            self._session = aiohttp.ClientSession(
-                connector=connector, timeout=self.timeout, headers=self._get_headers()
-            )
-            logger.debug("Created new aiohttp.ClientSession for EmbeddingAPI")
+            # 批量请求会并发进入，加锁保证整个生命周期只创建一个会话
+            async with self._session_lock:
+                if self._session is None or self._session.closed:
+                    connector = aiohttp.TCPConnector(
+                        limit_per_host=settings.MAX_CONCURRENT_REQUESTS,
+                        resolver=aiohttp.DefaultResolver(),
+                        family=socket.AF_INET,
+                        ttl_dns_cache=300,
+                        use_dns_cache=True,
+                        ssl=False,
+                    )
+                    self._session = aiohttp.ClientSession(
+                        connector=connector, timeout=self.timeout, headers=self._get_headers()
+                    )
+                    logger.debug("Created new aiohttp.ClientSession for EmbeddingAPI")
         return self._session
 
     def _get_headers(self) -> Dict[str, str]:
@@ -58,45 +62,77 @@ class EmbeddingClient:
         max_tries=settings.EMBEDDING_MAX_RETRIES,
         max_time=30,
     )
-    async def _make_request(self, text: str) -> List[float]:
+    async def _request_batch(self, texts: List[str]) -> List[List[float]]:
+        """一次 POST 向量化整批文本，按响应 index 还原成与输入等长、同序的列表。"""
+        if not texts:
+            return []
         async with self.semaphore:
             session = await self.get_session()
-            try:
-                start_time = time.time()
-                async with session.post(self.api_url, json={"input": text, "model": self.model}) as response:
-                    if response.status != 200:
-                        error_text = await response.text()
-                        logger.error(f"Embedding API error: {response.status} - {error_text}")
-                        raise Exception(f"Embedding API error: {response.status} - {error_text}")
-                    data = await response.json()
-                    logger.debug(f"Embedding API request completed in {time.time() - start_time:.2f}s")
-                    return data["data"][0]["embedding"]
-            except asyncio.TimeoutError:
-                logger.error(f"Embedding API timeout for text: {text[:50]}...")
-                raise
-            except Exception as e:
-                logger.error(f"Embedding API request failed: {e}")
-                raise
+            start_time = time.perf_counter()
+            async with session.post(self.api_url, json={"input": texts, "model": self.model}) as response:
+                if response.status != 200:
+                    error_text = await response.text()
+                    logger.error("Embedding API error: %s - %s", response.status, error_text)
+                    if response.status >= 500:
+                        # ClientResponseError 属于 aiohttp.ClientError，可触发退避重试
+                        raise aiohttp.ClientResponseError(
+                            response.request_info,
+                            response.history,
+                            status=response.status,
+                            message=error_text,
+                        )
+                    raise ValueError(f"Embedding API error {response.status}: {error_text}")
+                data = await response.json()
+            logger.debug(
+                "Embedding API batch (%s texts) completed in %.2fs",
+                len(texts), time.perf_counter() - start_time,
+            )
+
+        items = data["data"]
+        # OpenAI 兼容接口不保证 data 按 index 有序，必须显式还原
+        by_index = {item["index"]: item["embedding"] for item in items}
+        if len(by_index) != len(texts) or set(by_index) != set(range(len(texts))):
+            raise ValueError(
+                f"Embedding API returned {len(items)} vectors with invalid indices "
+                f"for {len(texts)} inputs"
+            )
+        vectors = [by_index[i] for i in range(len(texts))]
+
+        mismatched = [len(v) for v in vectors if len(v) != settings.MILVUS_VECTOR_DIMENSION]
+        if mismatched:
+            logger.warning(
+                "Embedding dimension mismatch: expected %s, got %s in %s/%s vectors",
+                settings.MILVUS_VECTOR_DIMENSION, mismatched[0], len(mismatched), len(vectors),
+            )
+        return vectors
+
+    async def _make_request(self, text: str) -> List[float]:
+        """单条向量入口，复用批量请求。"""
+        return (await self._request_batch([text]))[0]
 
     async def get_embedding(self, text: str) -> List[float]:
-        try:
-            cleaned_text = text.strip()
-            if not cleaned_text:
-                raise ValueError("Text cannot be empty")
-            if len(cleaned_text) > MAX_EMBEDDING_TEXT_LENGTH:
-                cleaned_text = cleaned_text[:MAX_EMBEDDING_TEXT_LENGTH]
-                logger.warning(f"Text truncated to {MAX_EMBEDDING_TEXT_LENGTH} characters")
+        cleaned_text = text.strip()
+        if not cleaned_text:
+            raise ValueError("Text cannot be empty")
+        if len(cleaned_text) > MAX_EMBEDDING_TEXT_LENGTH:
+            cleaned_text = cleaned_text[:MAX_EMBEDDING_TEXT_LENGTH]
+            logger.warning("Text truncated to %s characters", MAX_EMBEDDING_TEXT_LENGTH)
+        return await self._make_request(cleaned_text)
 
-            embedding = await self._make_request(cleaned_text)
-            if len(embedding) != settings.MILVUS_VECTOR_DIMENSION:
-                logger.warning(
-                    f"Embedding dimension mismatch: expected {settings.MILVUS_VECTOR_DIMENSION}, "
-                    f"got {len(embedding)}"
-                )
-            return embedding
-        except Exception as e:
-            logger.error(f"Failed to get embedding for text: {e}")
-            raise
+    async def _fallback_batch(self, batch: List[str], start: int) -> List[List[float]]:
+        """整批失败时降级为逐条；单条仍失败以零向量占位，保证与输入等长。"""
+        results = await asyncio.gather(
+            *(self._make_request(text) for text in batch), return_exceptions=True
+        )
+        zero = [0.0] * settings.MILVUS_VECTOR_DIMENSION
+        vectors: List[List[float]] = []
+        for offset, result in enumerate(results):
+            if isinstance(result, Exception):
+                logger.error("Failed to get embedding for text %s: %s", start + offset, result)
+                vectors.append(zero.copy())
+            else:
+                vectors.append(result)
+        return vectors
 
     async def get_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
         """分批并发生成向量；单条失败时以零向量占位，保证与输入等长。"""
@@ -108,27 +144,33 @@ class EmbeddingClient:
         if not cleaned_texts:
             return []
 
+        batches = [
+            cleaned_texts[i:i + self.batch_size]
+            for i in range(0, len(cleaned_texts), self.batch_size)
+        ]
+        results = await asyncio.gather(
+            *(self._request_batch(batch) for batch in batches), return_exceptions=True
+        )
+
         all_embeddings: List[List[float]] = []
-        total_batches = (len(cleaned_texts) - 1) // self.batch_size + 1
-        for batch_index, start in enumerate(range(0, len(cleaned_texts), self.batch_size), start=1):
-            batch = cleaned_texts[start:start + self.batch_size]
-            results = await asyncio.gather(
-                *(self.get_embedding(text) for text in batch), return_exceptions=True
-            )
-            for offset, result in enumerate(results):
-                if isinstance(result, Exception):
-                    logger.error(f"Failed to get embedding for text {start + offset}: {result}")
-                    all_embeddings.append([0.0] * settings.MILVUS_VECTOR_DIMENSION)
-                else:
-                    all_embeddings.append(result)
-            logger.info(f"Processed batch {batch_index}/{total_batches}")
+        for batch_index, (batch, result) in enumerate(zip(batches, results), start=1):
+            start = (batch_index - 1) * self.batch_size
+            if isinstance(result, Exception):
+                logger.warning(
+                    "Batch %s/%s failed (%s), falling back to per-text requests",
+                    batch_index, len(batches), result,
+                )
+                all_embeddings.extend(await self._fallback_batch(batch, start))
+            else:
+                all_embeddings.extend(result)
+            logger.info("Processed batch %s/%s", batch_index, len(batches))
         return all_embeddings
 
     async def get_model_info(self) -> Dict[str, Any]:
         try:
             start_time = time.perf_counter()
             embedding = await self.get_embedding("test")
-            logger.info(f"embedding模型测试时长: {time.perf_counter() - start_time}")
+            logger.info("embedding模型测试时长: %.2fs", time.perf_counter() - start_time)
             return {
                 "api_url": self.api_url,
                 "model": self.model,
@@ -138,7 +180,7 @@ class EmbeddingClient:
                 "available": True,
             }
         except Exception as e:
-            logger.error(f"Failed to get model info: {e}")
+            logger.error("Failed to get model info: %s", e)
             return {
                 "api_url": self.api_url,
                 "model": self.model,
@@ -149,11 +191,11 @@ class EmbeddingClient:
 
     async def health_check(self) -> Dict[str, Any]:
         try:
-            start_time = time.time()
+            start_time = time.perf_counter()
             embedding_model_info = await self.get_model_info()
             return {
                 "status": "healthy" if embedding_model_info.get("available", False) else "unhealthy",
-                "response_time_ms": (time.time() - start_time) * 1000,
+                "response_time_ms": (time.perf_counter() - start_time) * 1000,
                 "embedding_model_info": embedding_model_info,
             }
         except Exception as e:
