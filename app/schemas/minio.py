@@ -38,7 +38,7 @@ class UploadResult(BaseModel):
     content_type: Optional[str] = None
     size: int
     # 批量上传失败项的错误信息；成功项不设置该字段，配合
-    # response_model_exclude_unset 可保持成功响应与原实现完全一致。
+    # response_model_exclude_unset 时成功响应不含 error。
     error: Optional[str] = None
 
 

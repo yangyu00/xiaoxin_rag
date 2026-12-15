@@ -1,11 +1,11 @@
-"""接口冒烟测试 CLI（替代原先 27 个重复的 requests 脚本）。
+"""接口冒烟测试 CLI。
 
 用法：
     python tools/smoke_test.py --list
     python tools/smoke_test.py <场景名> [key=value ...] [--base-url URL]
 
-场景名对应原 my_test_unit 下的脚本名（去掉 _test 后缀、下划线转连字符），
-所有请求都经过同一个 Client，输出格式统一。删除类场景会二次确认。
+场景名对应 SCENARIOS 中的键名，所有请求都经过同一个 Client，输出格式统一。
+删除类场景会二次确认。
 """
 
 import argparse

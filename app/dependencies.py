@@ -1,6 +1,6 @@
 """依赖注入：客户端与任务存储由 lifespan 创建一次并挂在 app.state 上。
 
-服务层因此变成接收依赖的普通对象，不再依赖手写单例，也便于测试替换。
+服务层通过构造函数接收依赖。
 """
 
 from fastapi import Depends, Request

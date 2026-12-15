@@ -2,37 +2,25 @@ xiaoxin_rag 容器运行说明
 ================================
 0. 文档口径与唯一事实源
 ------------
-本文件只讲「怎么把容器跑起来」。架构、数据契约、配置项、降级与测试口径一律以
-README.md 为唯一事实源；两者冲突时以 README.md + run.sh 实际行为为准。
-本轮部署的所有结论来自 codeload 实际包体（yangyu00/xiaoxin_rag@master，
-tar.gz/refs/heads/master，HTTP 200、gzip 合法、解压 60 个文件）与本机实测，
-不复用历史项目结论、记忆或网页快照。
+本文件只讲「怎么把容器跑起来」。架构、数据契约、配置项、降级与测试口径以
+app/config.py、app/api/router.py、run.sh 等源码与配置为准；两者冲突时以源码与
+配置为准。
 仓库提供 Dockerfile（基于 python:3.12-slim，COPY . . 把源码放进 /app），
 但 run.sh 把整个项目目录挂载到容器 /app，容器内读到的是宿主机源码，
 改代码无需重建镜像；源码、.env、tools/samples/、output/ 都在宿主机，
 容器删掉数据不丢（挂卷会覆盖镜像内 /app 的同名内容）。
-本部署同时提供可直接 docker load 的自包含离线 tar（xiaoxin_rag-offline.tar），
-第 5 节给出 build 路径与 load 路径的并列口径；README.md 未涉及该归档，
-归档相关以本文件与 run.sh 实际行为为准。
-run.sh 与 how_to_run.txt 是宿主机侧的运行脚本，升级脚本无需重建镜像；
-离线归档的 L3 是 codeload 源码快照（含仓库自带的 run.sh / how_to_run.txt），
-挂卷后由宿主机版本覆盖，容器内以挂载卷为准。
+run.sh 与 how_to_run.txt 是宿主机侧的运行脚本；挂卷后容器内以挂载卷为准。
 
 1. 前置条件
 ------------
 - 已安装 Docker，当前终端用户能执行 docker；Linux / glibc x86_64
-  （python:3.12-slim 与离线 tar 均为 glibc，Alpine musl 不适用）
-- 镜像已存在：按第 5 节 build（xiaoxin_rag:latest），或直接 load 离线 tar
-  （xiaoxin_rag:offline）
+  （python:3.12-slim 为 glibc，Alpine musl 不适用）
+- 镜像已存在：按第 5 节 build（xiaoxin_rag:latest）
 - 镜像内已装 requirements.txt 全部运行时依赖（fastapi / uvicorn / pymilvus /
-  minio / aiohttp / pandas / openpyxl / xlrd 等）；离线 tar 的依赖在 /opt/deps
+  minio / aiohttp / pandas / openpyxl / xlrd 等）
 - run.sh 与 how_to_run.txt 放在项目根（与 app/、requirements.txt、.env.example
   同级）；放在别处请用 PROJECT_ROOT 指向项目根
 - 宿主侧需 curl（仅第 7 节自检用，run.sh 自身不依赖 curl）
-- 本机构建环境实测：无 docker CLI / daemon；registry-1.docker.io、ghcr.io、
-  quay.io 均 403；pypi.org、清华、阿里源 403；腾讯 PyPI 镜像与 codeload 200。
-  因此本轮实际交付的是自包含离线归档路径，标准 build 路径仅给出 Dockerfile
-  与等价命令，未在真机 docker build 验证（见第 8 节与最终验证清单）。
 
 2. 准备配置
 ------------
@@ -56,7 +44,6 @@ cp .env.example .env
   MINIO_ACCESS_KEY=<access-key>、MINIO_SECRET_KEY=<secret-key>、
   EMBEDDING_API_KEY=<api-key>、MINIO_ENDPOINT=<host:port>、
   MILVUS_URI=http://<host>:19530、EMBEDDING_API_URL=http://<host>:<port>/v1/embeddings
-离线归档 config 里只有 XIAOXIN_CREDENTIALS_PLACEHOLDER 一条占位说明。
 .env 放项目根目录即可，由 pydantic-settings 按「环境变量 > 项目根 .env >
 代码默认值」读取，大小写敏感；.env 只在进程启动时读一次，改完必须重启
 容器（见第 4 节）。仓库自带 .env 含内网地址与开发用明文口令，部署前替换；
@@ -90,12 +77,10 @@ ENV_FILE=/etc/xiaoxin/prod.env ./run.sh   # 额外凭据用 --env-file 注入
 HEALTH_CMD='...' ./run.sh                 # 换端口时覆盖镜像内健康探测（见第 6 节）
 IMAGE=xiaoxin_rag:offline ./run.sh        # 用自包含离线 tar 镜像
 ./run.sh help 是参数与环境变量的完整清单，增改模式请同步改 usage()。
-与范本项目（86_reject_reason）的模式差异：本项目只有单一 FastAPI 服务进程，
-没有调度 / 清理 / 每日分析，因此不提供 schedule / cleanup / once；仓库没有
-tests/ 目录，也不提供 test 模式。对应「立即跑一次」语义的是 smoke（仓库自带
+本项目只有单一 FastAPI 服务进程。对应「立即跑一次」语义的是 smoke（仓库自带
 tools/smoke_test.py）与 verify（tools/verify_query_backend.py）；两者参数原样
 透传，仓库脚本用法见 README.md 冒烟测试与查询后端验证两节。smoke 需要
-requirements-dev.txt 的 requests：离线 tar 已含，标准 build 镜像需自行
+requirements-dev.txt 的 requests：标准 build 镜像需自行
 pip install -r requirements-dev.txt 后再用。
 
 4. 容器命名、日志与清理（与 run.sh 一致）
@@ -121,10 +106,8 @@ pip install -r requirements-dev.txt 后再用。
 
 (1) 非 root：变量 HOST_UID="$(id -u)"、HOST_GID="$(id -g)"；公共段
     --user "${HOST_UID}:${HOST_GID}"；回显「用户 : …（非 root，与当前终端一致）」。
-    目的：避免挂载卷内 output/ 等产物目录出现 root 属主。冲突：离线归档
-    config.User 写死为 0:0，运行时 --user 会覆盖它，属运行时参数不进
-    config，无需改归档；--user 后容器无 root 能力，若挂载目录属主不是当前
-    uid/gid 会写不进去（见 Q&A）。
+    目的：避免挂载卷内 output/ 等产物目录出现 root 属主。--user 后容器无
+    root 能力，若挂载目录属主不是当前 uid/gid 会写不进去（见 Q&A）。
 
 (2) seccomp：变量 SECCOMP_OPT（默认 unconfined）；公共段
     --security-opt seccomp=unconfined；SECCOMP_OPT=0 关闭（不加该参数，
@@ -138,8 +121,6 @@ pip install -r requirements-dev.txt 后再用。
     -v "${PROJECT_ROOT}:/app"；回显「挂载 : … -> /app （整个项目）」。
     目的见第 0、4 节：容器内以宿主机源码为准，挂卷覆盖镜像内同名内容，
     改代码/脚本无需重建镜像；日志也落在该挂载卷内，容器删掉数据不丢。
-    冲突：镜像 L3 的 /app 源码与 config.WorkingDir 都被挂卷遮蔽，
-    因此离线归档 L3 的源码只作为「不挂卷时也能跑」的兜底。
 
 (4) 端口 / -e TZ：端口遵循「命令行 XIAOXIN_PORT / PORT > 项目 .env >
     默认 33333」，-p "${PORT_VALUE}:${PORT_VALUE}" 与
@@ -181,7 +162,7 @@ pip install -r requirements-dev.txt 后再用。
     xiaoxin_rag:offline \
     /opt/yb/runtimes/python/3.12/bin/python3.12 tools/smoke_test.py --list
 
-5. 自行构建 / 导入镜像
+5. 自行构建镜像
 ------------------------
 标准 build 路径（需联网与 Docker daemon、可访问 python:3.12-slim 与 PyPI）：
 docker build -t xiaoxin_rag:latest .
@@ -192,31 +173,9 @@ python -c urllib 探测本地 /，非 root 由 run.sh 的 --user 在运行时指
 适用场景：有 daemon、能拉基础镜像、能装依赖、需要反复改 Dockerfile  rebuild
 的开发机与 CI。
 
-离线 tar 路径（无镜像仓库 / 无外网 / 要求 load 后不拉基础镜像、不联网装依赖）：
 docker load -i xiaoxin_rag-offline.tar      # 得到 xiaoxin_rag:offline
 IMAGE=xiaoxin_rag:offline ./run.sh
-适用场景：离线内网、air-gapped 环境、没有镜像仓库但有 docker daemon 的机器；
-load 后直接 run，不依赖任何外部拉取。
-该归档是 scratch 型三层镜像：L1 精简 Python 3.12 运行时 + 按 ELF 的
-DT_NEEDED 递归闭包展开的最小系统库（/lib/x86_64-linux-gnu，10 个）
-+ CA 证书；L2 依赖离线展开到 /opt/deps（49 个 wheel）；L3 源码与构建文件
-到 /app（codeload 包，仅排除含凭据的 .env）。config 里
-PYTHONPATH=/opt/deps:/app、LD_LIBRARY_PATH=/lib/x86_64-linux-gnu 已固化，
-HEALTHCHECK 探测本地 /，User=0:0、Cmd、WorkingDir、ExposedPorts 写死，
-凭据只留 XIAOXIN_CREDENTIALS_PLACEHOLDER 占位说明。
-RPATH / $ORIGIN 相对位置：Python 解释器自带 $ORIGIN/../lib，numpy 的扩展
-带 $ORIGIN/../../numpy.libs；L2 展开时保留了 wheel 内 numpy.libs/ 的相对
-结构，迁到容器内 /opt/deps 后仍可解析；闭包系统库放在 glibc 默认搜索路径
-并由 config.Env 的 LD_LIBRARY_PATH 固化，/lib64/ld-linux-x86-64.so.2 以
-相对软链指向 /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 满足 PT_INTERP。
-两点差异要记住：
-  * 镜像 PATH 里没有 python3，run.sh 在 IMAGE 的 tag 含 :offline 时自动把
-    PYTHON_BIN 切到 /opt/yb/runtimes/python/3.12/bin/python3.12；也可用
-    PYTHON_BIN=... 显式覆盖。
-  * 镜像内没有 /bin/sh 等 shell，shell 模式不适用；要调试可用
     SHELL_BIN=/opt/yb/runtimes/python/3.12/bin/python3.12 ./run.sh shell
-    进 Python REPL，或直接靠 docker logs / ./run.sh logs 排查。
-
 6. 端口口径
 ------------
 命令行 XIAOXIN_PORT / PORT > 项目 .env 中的 XIAOXIN_PORT > 默认 33333。
@@ -226,11 +185,11 @@ run.sh 用解析出的同一个值做 -p 映射，同时作为 uvicorn --port �
 注意：README 的「python -m app.main」把 33333 硬编码在 app/main.py 里，
 换端口必须走 ./run.sh（或显式 uvicorn app.main:app --port <PORT>），
 否则会出现 -p 映射与进程监听错配。
-另一个坑：Dockerfile 的 HEALTHCHECK 与离线 tar 的 config.Healthcheck 都把
-127.0.0.1:33333/ 写死，换端口后会误报 unhealthy。可用
+另一个坑：Dockerfile 的 HEALTHCHECK 把 127.0.0.1:33333/ 写死，换端口后会
+误报 unhealthy。可用
 XIAOXIN_PORT=8080 HEALTH_CMD="python3 -c 'import urllib.request;urllib.request.urlopen(\"http://127.0.0.1:8080/\",timeout=4)'" ./run.sh
-把探测命令一并覆盖（离线镜像需把 python3 换成镜像内 Python 绝对路径），
-或改 Dockerfile 重新 build；服务是否就绪仍以第 7 节的 / 探测为准。
+把探测命令一并覆盖，或改 Dockerfile 重新 build；服务是否就绪仍以第 7 节的 /
+探测为准。
 
 7. serve 模式的进程结构与启动后自检
 --------------------------------------
@@ -238,8 +197,8 @@ XIAOXIN_PORT=8080 HEALTH_CMD="python3 -c 'import urllib.request;urllib.request.u
     python -m uvicorn app.main:app --host 0.0.0.0 --port <PORT>
 lifespan 启动时各创建一次 MinIO / Milvus / Embedding 客户端并挂到 app.state，
 随后做三路健康检查、确保业务桶与业务集合/分区存在；自检失败只记 warning，
-不阻断启动，请用 /health 复核。外部不可达时启动会明显变慢（本机离线实测
-把三路地址指向 127.0.0.1:1 后约 38 秒才就绪），
+不阻断启动，请用 /health 复核。外部不可达时启动会等待三路健康检查返回
+（顺序执行）；
 STARTUP_CHECK_SECONDS（默认 3）只判容器是否存活 / 是否崩溃循环，不判端口
 就绪；就绪后用下面的 curl 复核。
 启动后自检：
@@ -252,7 +211,7 @@ curl http://localhost:33333/health            # 聚合外部依赖状态，仅�
 **不要用 /health 做存活判定**：它聚合 MinIO / Milvus / Embedding 状态，
 外部不可达时返回 200 degraded 甚至 503，会把「外部依赖没配好」误判成
 「容器没起来」。业务接口一律以 /api/v1 开头，完整字段以 /docs 为准；
-外部依赖不可达时业务接口返回 500 属预期（本机实测结论）。
+外部依赖不可达时业务接口返回 500 属预期。
 
 8. 常见问题
 ------------
@@ -262,7 +221,6 @@ Q: 启动秒退？        ./run.sh logs，或 less output/run.log；修完 ./run
 Q: output/ 权限错误？ 确认宿主机项目目录属主是 $(id -u):$(id -g)；
 NFS / 特殊挂载需显式 chmod。
 Q: 怎么确认非 root？ ./run.sh shell 后执行 id，应输出与宿主机一致的 uid/gid；
-离线 scratch 镜像无 /bin/sh，替代方式：
   docker inspect -f '{{.Config.User}} {{.HostConfig.UsernsMode}}' xiaoxin_rag
   或 SHELL_BIN=/opt/yb/runtimes/python/3.12/bin/python3.12 ./run.sh shell
   进 REPL 后 import os; print(os.getuid(), os.getgid())。
@@ -283,6 +241,3 @@ Q: /health 是 degraded？ 这是外部 MinIO / Milvus / Embedding 不可达或�
   配置后重启容器（.env 只在启动时读一次）。
 Q: smoke 报缺 requests？ 标准 build 镜像只装 requirements.txt，需
   pip install -r requirements-dev.txt；离线 tar 已含 requests。
-Q: 离线 tar 的 shell 模式进不去？ 镜像是 scratch 型、没有 /bin/sh；用
-  docker logs / ./run.sh logs 排查，或 SHELL_BIN 指向镜像内 Python。
-Q: 离线 tar 与标准 build 怎么选？ 见第 5 节两条路径的适用场景。

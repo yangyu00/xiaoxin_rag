@@ -2,8 +2,6 @@
 
 基于 FastAPI 的 RAG 知识库后端：**MinIO 存原始文件、Milvus 存向量、外部 Embedding API 负责文本向量化**。以 Excel 知识表批量导入为核心入口，同时提供 QA 对维护、语义检索、集合/分区/存储桶管理等 HTTP 接口。
 
-本项目为原仓库的一次**保持接口契约不变**的彻底重构：对外 HTTP 接口（路径、方法、参数位置与默认值、状态码、响应字段、tags）保持一致，仅重排内部结构、消除冗余并补齐工程化配套。相对原实现的少量对外可见差异见「与原实现的契约差异」。
-
 ## 架构
 
 ```
@@ -23,13 +21,15 @@ app/constants.py     全局常量
 
 路由总前缀 `settings.API_PREFIX`（默认 `/api/v1`），完整挂载关系见 `app/api/router.py`；`/health` 与 `/` 挂在应用根上。
 
+业务集合由 `DocumentSchemaManager.get_schema()` 定义，字段依次为 `id`(INT64，主键，`auto_id=False`)、`file_id`(VARCHAR 255)、`file_path`(VARCHAR 500)、`text`(VARCHAR 65535)、`embedding`(FLOAT_VECTOR，`dim=MILVUS_VECTOR_DIMENSION`)、`metadata`(JSON)、`created_at`(INT64)，`enable_dynamic_field=True`；索引为 `embedding` 上的 HNSW/COSINE（`M=16, efConstruction=200`）。Excel 导入以「*标准问题」列为 `text` 与向量化输入，其余列进 `metadata`，「*答案」列改名为 `content`；文件名后缀只允许 `.xlsx` / `.xls`。
+
 ## 目录
 
 ```
 xiaoxin_rag/
 ├── app/                     应用源码（见上）
 ├── tools/
-│   ├── smoke_test.py        接口冒烟测试 CLI（替代原先 27 个重复脚本）
+│   ├── smoke_test.py        接口冒烟测试 CLI
 │   └── samples/             5 个 .xlsx 样例
 ├── .env                     当前环境配置（沿用原仓库，含明文凭据，勿提交）
 ├── .env.example             脱敏配置样例
@@ -49,7 +49,13 @@ python -m app.main                 # 端口 33333
 # 或： uvicorn app.main:app --host 0.0.0.0 --port 33333
 ```
 
+容器编排入口：`run.sh` 默认 `all`/`serve`，用 `python3 -m uvicorn app.main:app --host 0.0.0.0 --port <PORT>` 后台启动；`PORT_VALUE` 优先级为命令行 `XIAOXIN_PORT`/`PORT` > 项目 `.env` 中的 `XIAOXIN_PORT` > 默认 33333，同一值用于 `-p` 映射与 `uvicorn --port`。`smoke`/`verify`/`shell` 为一次性模式，公共段一律带 `--user`、`--security-opt`、`-v "${PROJECT_ROOT}:/app"`、`-w /app`、`-e TZ`、`-e XIAOXIN_PORT` 与端口映射。`Dockerfile` 的 `CMD` 与 `HEALTHCHECK` 固定 33333，换端口用 `XIAOXIN_PORT` 与 `HEALTH_CMD` 覆盖。
+
+工程基线：`Dockerfile` 基于 `python:3.12-slim`；运行时依赖见 `requirements.txt`（`fastapi`、`uvicorn`、`pydantic`、`pydantic-settings`、`python-multipart`、`pymilvus`、`minio`、`aiohttp`、`backoff`、`pandas`、`openpyxl`、`xlrd`），冒烟测试另需 `requirements-dev.txt` 的 `requests`。容器公共段默认 `-e TZ=Asia/Shanghai`，端口默认 33333，`API_PREFIX` 默认 `/api/v1`。
+
 外部依赖：MinIO、Milvus（支持 `AsyncMilvusClient`）、一个 OpenAI 兼容 `/v1/embeddings` 服务（输出维度需与 `MILVUS_VECTOR_DIMENSION` 一致）。启动时会自动做三路健康检查、确保业务桶与业务集合/分区存在；自检失败只记 warning，不阻断启动，请用 `/health` 复核。
+
+外部依赖的键名、获取渠道与缺失行为（属外部依赖）：MinIO（`MINIO_ENDPOINT`、`MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`）、Milvus（`MILVUS_URI`）、Embedding 服务（`EMBEDDING_API_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`）由部署方提供，取值不随仓库附带；获取渠道占位：`<内部密钥管理或 docker run -e / --env-file 环境注入>`，责任人占位：`<部署方/运维>`，键名占位见 `.env.example`（`<minio-host>:39000`、`<access-key>` 等）。缺失行为：不设置时回落到 `app/config.py` 默认值，`lifespan` 三路健康检查失败只记 warning、不阻断启动，`/health` 返回 `degraded` 或 503，外部依赖不可达时业务接口返回 500。
 
 ```bash
 curl http://localhost:33333/
@@ -67,6 +73,8 @@ curl http://localhost:33333/health
 | Milvus | `MILVUS_URI`、`MILVUS_DEFAULT_COLLECTION`、`MILVUS_VECTOR_DIMENSION`、`MILVUS_COLLECTION_NAMES`、`MILVUS_PARTITION_NAMES`、`MILVUS_SEARCH_EF`、`MILVUS_QUERY_BACKEND` |
 | Embedding | `EMBEDDING_API_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`、`EMBEDDING_API_TIMEOUT`、`EMBEDDING_API_BATCH_SIZE`、`EMBEDDING_MAX_RETRIES` |
 | 运行 | `MAX_UPLOAD_SIZE`、`MAX_CONCURRENT_REQUESTS`、`THREAD_POOL_EXECUTOR_WORKERS`、`APP_TITLE`、`APP_VERSION`、`API_PREFIX` |
+
+未设置且 `.env` 未覆盖时，`app/config.py` 的默认值生效：`APP_TITLE="FastAPI MinIO Milvus Service"`、`APP_VERSION="1.0.0"`、`API_PREFIX="/api/v1"`；`MINIO_ENDPOINT="localhost:9000"`、`MINIO_SECURE=False`、`MINIO_BUCKET_NAME="yybucket"`、`MINIO_REGION=None`、`MINIO_FILE_PREFIX="uploaded_files"`；`MILVUS_URI="http://localhost:19530"`、`MILVUS_COLLECTION_NAMES=["region", "region_test"]`、`MILVUS_PARTITION_NAMES` 为 18 个分区名、`MILVUS_DEFAULT_COLLECTION="region_test"`、`MILVUS_VECTOR_DIMENSION=1024`、`MILVUS_SEARCH_EF=64`、`MILVUS_QUERY_BACKEND="search_hydrate"`；`EMBEDDING_API_TIMEOUT=120`、`EMBEDDING_API_BATCH_SIZE=10`、`EMBEDDING_MODEL="text-embedding-ada-002"`、`EMBEDDING_MAX_RETRIES=3`；`MAX_UPLOAD_SIZE=52428800`、`MAX_CONCURRENT_REQUESTS=10`、`THREAD_POOL_EXECUTOR_WORKERS=10`。凭据类键 `MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`、`EMBEDDING_API_KEY` 的默认值与取值见 `app/config.py` 与部署方注入，不在本文给出明文。
 
 `MILVUS_QUERY_BACKEND` 以 `Literal["search_hydrate", "direct_query"]` 约束取值，拼错会在启动期报错而不是静默回退。
 
@@ -86,16 +94,7 @@ curl http://localhost:33333/health
 
 典型流程：上传 Excel → 轮询 `/status/{file_id}` → `POST /api/v1/milvus_op/vectors/semantic_search` 检索。
 
-## 与原实现的契约差异
-
-以下为重构时相对原始仓库仅有的几处对外可见变化；路径、方法、参数位置与默认值、状态码、响应字段均保持一致：
-
-- `UploadResult` 新增可选 `error` 字段：`/minio_op/files/upload` 与 `/upload-multiple` 使用 `response_model_exclude_unset=True`，**成功响应不含该字段**，仅失败项会额外带上 `error`。这是 OpenAPI 组件 schema 的唯一结构差异。
-- 错误 `detail` 去掉重复的包装前缀（如 `Failed to list buckets: List buckets failed: ...` 简化为后者），状态码与 `{"detail": ...}` 结构不变。
-- `insert_qa` 未指定 `region_num` 时不再以 `None` 调用 `has_partition` / `create_partition`，与 Excel 导入侧逻辑统一。
-- `semantic_search` 的 `distance` 由相似度副本修正为真正的余弦距离，见下节。
-
-原实现中以下配置项均无引用、已被清理，配置了也不会生效：`ALLOWED_EXTENSIONS`、`MAX_ROWS_PER_FILE`、`SEARCH_TOP_K`、`SEARCH_SCORE_THRESHOLD`、`MAX_WORKERS`、`MILVUS_TIMEOUT`、`MILVUS_SEARCH_PARAM`、`EMBEDDING_RETRY_DELAY`。其中 `MILVUS_SEARCH_PARAM` 的 `ef:64` 语义已由 `MILVUS_SEARCH_EF` 重新落地并真正生效；实际行为由 `validate_excel_file()`、路由默认值与 `build_search_params()` 决定。
+`UploadResult` 含可选 `error` 字段：`/minio_op/files/upload` 与 `/upload-multiple` 使用 `response_model_exclude_unset=True`，**成功响应不含该字段**，仅失败项会额外带上 `error`。错误响应统一为 `{"detail": ...}` 结构；`semantic_search` 的 `distance` 语义见「检索参数与得分语义」。
 
 ## 冒烟测试
 
@@ -108,6 +107,8 @@ python tools/smoke_test.py document-delete file_id=<任务ID>
 ```
 
 参数以 `key=value` 覆盖默认值，`--base-url` 可切换服务地址；删除类场景需交互确认。
+
+验收闭环：`tools/smoke_test.py` 以 `--base-url`（默认 `http://localhost:33333`）指向服务，`--list` 列出全部场景，场景名与请求见 `SCENARIOS`，`key=value` 覆盖 `DEFAULTS`，删除类场景会二次确认；`tools/verify_query_backend.py` 退出码 `0` = `direct_query` 可切换、`2` = 未通过、`1` = 连接/前置条件失败无法下结论。服务就绪以 `/` 返回 200 判定（纯本地端点），`/health` 聚合 MinIO / Milvus / Embedding 状态，只作复核，不做存活判定。
 
 ## 检索参数与得分语义
 
@@ -140,17 +141,14 @@ python tools/verify_query_backend.py --collection region_test --report report.js
 | 结果上限 | search `limit=999`，超出会静默漏 metadata | 无此上限 |
 | 分区 | 回填 search 未限定分区 | 按 `region_num` 精确限定 |
 
-确认稳定运行后，可删除 `VectorService._hydrate_metadata` 与 `search_hydrate` 分支，把 `direct_query` 固化为唯一路径。
-
 ## 已知约束
 
-这些是原仓库的已知约束或历史契约，为保证业务功能不变而原样保留，后续可单独评估：
+当前实现约束：
 
 - 上传任务状态是**进程内内存**，重启丢失、多实例不共享；`UploadTaskStore` 已把状态封装成可替换对象，接 Redis 只需实现同一组方法。
 - `GET /documents_search` 的 `bucket_name` 仍是 `Form` 参数（历史契约），不传即走默认桶。
 - `/` 返回的 `endpoints` 含历史路径提示，为兼容既有调用方保留，实际路径见上表。
-- CORS 为 `allow_origins=["*"]` + `allow_credentials=True`，生产环境应限制来源；启动自检失败只记 warning、不阻断启动，请用 `/health` 复核。
+- CORS 为 `allow_origins=["*"]` + `allow_credentials=True`，生产环境应限制来源。
 - `delete_file_and_vectors` 采用宽松成功语义：MinIO 侧无匹配对象、Milvus 侧无匹配向量都算对应侧成功。
 - Embedding 单条失败时以**零向量占位**（`get_embeddings_batch` 与输入等长），输入文本超长会截断到 `MAX_EMBEDDING_TEXT_LENGTH=8000` 字符。
-- `.env` 沿用原仓库内容（含内网地址与明文开发口令），仅新增 `.env.example` 与 `.gitignore` 提示，部署前请替换并改用密钥管理。
 - `get_qa_by_ids` 默认仍保留 `search` 回填 `metadata` 的绕法（见上节），未经真机验证不要切换 `MILVUS_QUERY_BACKEND`。

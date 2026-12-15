@@ -15,7 +15,6 @@ router = APIRouter()
 async def list_buckets(service: BucketService = Depends(get_bucket_service)):
     """
     列出所有存储桶
-    直接调用服务层方法，返回 BucketInfo 列表
     """
     return await service.list_buckets()
 
@@ -24,7 +23,6 @@ async def list_buckets(service: BucketService = Depends(get_bucket_service)):
 async def get_bucket_names(service: BucketService = Depends(get_bucket_service)):
     """
     仅获取所有存储桶名称列表
-    对应服务层的 get_bucket_names 方法
     """
     return await service.get_bucket_names()
 
@@ -37,7 +35,6 @@ async def create_bucket(
 ):
     """
     创建存储桶
-    委托给服务层处理命名验证和存在性检查
     """
     return await service.create_bucket(bucket_name, location)
 
@@ -50,7 +47,6 @@ async def delete_bucket(
 ):
     """
     删除存储桶
-    委托给服务层处理存在性检查和删除逻辑
     """
     return await service.delete_bucket(bucket_name, force)
 
@@ -62,7 +58,6 @@ async def ensure_bucket(
 ):
     """
     确保存储桶存在（不存在则创建）
-    对应服务层的 ensure_bucket 方法
     """
     exists = await service.ensure_bucket(bucket_name)
     return {

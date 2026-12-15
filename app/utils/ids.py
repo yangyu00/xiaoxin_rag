@@ -1,4 +1,4 @@
-"""标识符生成：文件 ID 与 Milvus 主键原本在两个服务里各写了一份，此处统一。"""
+"""标识符生成：文件 ID 与 Milvus 主键。"""
 
 import random
 import uuid

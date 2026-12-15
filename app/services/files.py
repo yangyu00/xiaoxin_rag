@@ -87,7 +87,7 @@ class FileService:
                 filename=filename, bucket_name=self._bucket(bucket_name)
             )
         except Exception as e:
-            # 与原有接口保持一致：下载失败统一按 404 返回
+            # 下载失败统一按 404 返回
             raise NotFoundError(f"File not found: Download failed: {e}")
 
     async def get_file_info(self, filename: str, bucket_name: Optional[str] = None) -> FileInfo:

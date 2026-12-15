@@ -1,4 +1,4 @@
-"""全部路由的挂载关系集中在这一处，路径与 tags 与原实现完全一致。"""
+"""全部路由的挂载关系集中在这一处，路径与 tags 在此定义。"""
 
 from fastapi import APIRouter
 

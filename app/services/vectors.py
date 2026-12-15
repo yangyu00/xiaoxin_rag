@@ -104,7 +104,7 @@ class VectorService:
     async def upsert_qa(self, query: str, answer: str, region_num: Optional[str],
                         collection_name: Optional[str], metadata_str: Optional[str],
                         vector_id: str) -> Dict[str, Any]:
-        """指定 ID 存在时更新；不存在则跳过（保持原有语义）。"""
+        """指定 ID 存在时更新；不存在则跳过。"""
         collection = self._collection(collection_name)
         partition = self._partition(region_num)
         await self._require_collection(collection)
@@ -165,7 +165,7 @@ class VectorService:
             results = await self.milvus.query_by_ids(
                 collection_name=collection, ids=ids, partition_name=partition
             )
-            # pymilvus 的 get 不返回 JSON 字段完整内容，沿用原有的 search 回填 metadata 方案
+            # pymilvus 的 get 不返回 JSON 字段完整内容，用 search 回填 metadata
             await self._hydrate_metadata(results, collection)
             return results
         except Exception as e:
@@ -225,7 +225,7 @@ class VectorService:
         for hit in results[0] if results else []:
             entity = hit.get("entity", {})
             # COSINE 索引返回的 distance 实际是余弦相似度：[-1, 1] 且越大越相似，
-            # 因此 score_threshold 是相似度下限（过滤方向与原实现一致）。
+            # 因此 score_threshold 是相似度下限。
             similarity = hit.get("distance", 0.0)
             metadata = hit.get("metadata", {})
             if similarity < score_threshold:

@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     # HNSW 查询时候选池大小 (ef)。必须 >= limit，越大召回越高、延迟越高。
     MILVUS_SEARCH_EF: int = 64
     # get_qa_by_ids 的取数后端：
-    #   search_hydrate = 原实现，get + search 回填 metadata（依赖 embedding，且受 999 上限约束）；
+    #   search_hydrate = get + search 回填 metadata（依赖 embedding，且受 999 上限约束）；
     #   direct_query   = 单次 query(filter="id in [...]") 精确取全部字段，无需 embedding。
     # 切换前请用 tools/verify_query_backend.py 在当前 Milvus + pymilvus 组合上验证 JSON 字段完整性。
     MILVUS_QUERY_BACKEND: Literal["search_hydrate", "direct_query"] = "search_hydrate"
