@@ -1,9 +1,12 @@
 xiaoxin_rag 容器运行说明
 ================================
-0. 文档口径
+0. 文档口径与唯一事实源
 ------------
-本文件只讲「怎么把容器跑起来」。架构、数据契约、配置项、降级与测试口径
-一律以 README.md 为唯一事实源；两者冲突时以 README.md + run.sh 实际行为为准。
+本文件只讲「怎么把容器跑起来」。架构、数据契约、配置项、降级与测试口径一律以
+README.md 为唯一事实源；两者冲突时以 README.md + run.sh 实际行为为准。
+本轮部署的所有结论来自 codeload 实际包体（yangyu00/xiaoxin_rag@master，
+tar.gz/refs/heads/master，HTTP 200、gzip 合法、解压 60 个文件）与本机实测，
+不复用历史项目结论、记忆或网页快照。
 仓库提供 Dockerfile（基于 python:3.12-slim，COPY . . 把源码放进 /app），
 但 run.sh 把整个项目目录挂载到容器 /app，容器内读到的是宿主机源码，
 改代码无需重建镜像；源码、.env、tools/samples/、output/ 都在宿主机，
@@ -11,12 +14,14 @@ xiaoxin_rag 容器运行说明
 本部署同时提供可直接 docker load 的自包含离线 tar（xiaoxin_rag-offline.tar），
 第 5 节给出 build 路径与 load 路径的并列口径；README.md 未涉及该归档，
 归档相关以本文件与 run.sh 实际行为为准。
-run.sh 与 how_to_run.txt 是宿主机侧的运行脚本，不进镜像（离线 tar 的 L3
-也不含）；容器通过挂卷在 /app 下看到它们，升级脚本无需重建镜像。
+run.sh 与 how_to_run.txt 是宿主机侧的运行脚本，升级脚本无需重建镜像；
+离线归档的 L3 是 codeload 源码快照（含仓库自带的 run.sh / how_to_run.txt），
+挂卷后由宿主机版本覆盖，容器内以挂载卷为准。
+
 1. 前置条件
 ------------
-- 已安装 Docker，当前终端用户能执行 docker
-- Linux / glibc x86_64（python:3.12-slim 与离线 tar 均为 glibc，Alpine musl 不适用）
+- 已安装 Docker，当前终端用户能执行 docker；Linux / glibc x86_64
+  （python:3.12-slim 与离线 tar 均为 glibc，Alpine musl 不适用）
 - 镜像已存在：按第 5 节 build（xiaoxin_rag:latest），或直接 load 离线 tar
   （xiaoxin_rag:offline）
 - 镜像内已装 requirements.txt 全部运行时依赖（fastapi / uvicorn / pymilvus /
@@ -24,12 +29,18 @@ run.sh 与 how_to_run.txt 是宿主机侧的运行脚本，不进镜像（离线
 - run.sh 与 how_to_run.txt 放在项目根（与 app/、requirements.txt、.env.example
   同级）；放在别处请用 PROJECT_ROOT 指向项目根
 - 宿主侧需 curl（仅第 7 节自检用，run.sh 自身不依赖 curl）
+- 本机构建环境实测：无 docker CLI / daemon；registry-1.docker.io、ghcr.io、
+  quay.io 均 403；pypi.org、清华、阿里源 403；腾讯 PyPI 镜像与 codeload 200。
+  因此本轮实际交付的是自包含离线归档路径，标准 build 路径仅给出 Dockerfile
+  与等价命令，未在真机 docker build 验证（见第 8 节与最终验证清单）。
+
 2. 准备配置
 ------------
 cp .env.example .env
 查询 API（serve）最少可以不配任何项：config.py 有默认值，lifespan 的三路自检
 （MinIO / Milvus / Embedding API）失败只记 warning、不阻断启动，/ 与 /docs
-照常可用，/health 返回 200 degraded。要跑通业务接口需补齐：
+照常可用，/health 返回 200 degraded。要跑通业务接口需补齐（凭据不进镜像，
+用 docker run -e / --env-file 注入，或使用挂卷内项目根的 .env）：
   MinIO     MINIO_ENDPOINT / MINIO_ACCESS_KEY / MINIO_SECRET_KEY /
             MINIO_SECURE / MINIO_BUCKET_NAME / MINIO_FILE_PREFIX
   Milvus    MILVUS_URI / MILVUS_DEFAULT_COLLECTION / MILVUS_VECTOR_DIMENSION /
@@ -40,12 +51,19 @@ cp .env.example .env
             EMBEDDING_MAX_RETRIES
   运行参数  MAX_UPLOAD_SIZE / MAX_CONCURRENT_REQUESTS /
             THREAD_POOL_EXECUTOR_WORKERS / APP_TITLE / APP_VERSION / API_PREFIX
+  部署侧   XIAOXIN_PORT（端口，默认 33333）、TZ（默认 Asia/Shanghai）
+凭据注入清单（以下值只留占位说明，绝不写死在镜像 config.Env 里）：
+  MINIO_ACCESS_KEY=<access-key>、MINIO_SECRET_KEY=<secret-key>、
+  EMBEDDING_API_KEY=<api-key>、MINIO_ENDPOINT=<host:port>、
+  MILVUS_URI=http://<host>:19530、EMBEDDING_API_URL=http://<host>:<port>/v1/embeddings
+离线归档 config 里只有 XIAOXIN_CREDENTIALS_PLACEHOLDER 一条占位说明。
 .env 放项目根目录即可，由 pydantic-settings 按「环境变量 > 项目根 .env >
 代码默认值」读取，大小写敏感；.env 只在进程启动时读一次，改完必须重启
 容器（见第 4 节）。仓库自带 .env 含内网地址与开发用明文口令，部署前替换；
 .dockerignore 已排除 .env 及 .env.*（保留 .env.example），凭据不进镜像。
 也可以不建 .env，改用 ENV_FILE=<密钥文件> ./run.sh（--env-file 注入），
-或自行 docker run -e 逐项注入；示例见第 3 节。
+或自行 docker run -e 逐项注入；示例见第 3、5 节。
+
 3. 用 run.sh 启动（推荐）
 --------------------------
 chmod +x run.sh
@@ -61,6 +79,8 @@ chmod +x run.sh
 ./run.sh help                  # 显示完整用法
 DETACH=0 ./run.sh all          # 前台运行，实时日志，退出即自动清理容器
 XIAOXIN_PORT=8080 ./run.sh     # 换端口（也可写进 .env），映射与监听一致
+SECCOMP_OPT=0 ./run.sh         # 关闭 seccomp 放开，回落 daemon 默认 profile
+SECCOMP_OPT=/etc/docker/seccomp.json ./run.sh   # 自定义 seccomp profile
 STARTUP_CHECK_SECONDS=0 ./run.sh   # 关闭启动后的秒退自检
 RESTART_POLICY=no ./run.sh     # 关闭长驻容器的自动拉起（默认 unless-stopped）
 DOCKER_LOG_LIMIT=0 ./run.sh    # daemon 非 json-file 驱动时关闭 --log-opt
@@ -77,38 +97,118 @@ tools/smoke_test.py）与 verify（tools/verify_query_backend.py）；两者参�
 透传，仓库脚本用法见 README.md 冒烟测试与查询后端验证两节。smoke 需要
 requirements-dev.txt 的 requests：离线 tar 已含，标准 build 镜像需自行
 pip install -r requirements-dev.txt 后再用。
+
 4. 容器命名、日志与清理（与 run.sh 一致）
 ------------------------------------------
 * run.sh 固定使用 --name xiaoxin_rag（可用 CONTAINER_NAME 覆盖）。
 * 后台模式（DETACH=1，默认）**不加 --rm**：启动失败时容器与日志都保留，
-可直接 docker logs / ./run.sh logs 排查；排查完用 ./run.sh stop 清理。
-再次启动会自动归档上次退出容器的日志、删除旧容器后重建，不挡重启。
+  可直接 docker logs / ./run.sh logs 排查；排查完用 ./run.sh stop 清理。
+  再次启动会自动归档上次退出容器的日志、删除旧容器后重建，不挡重启。
 * 前台模式（DETACH=0）才加 --rm -i（有 TTY 时再加 -t），退出即自动清理。
 * 日志归档路径默认 <项目根>/output/run.log，可用 XIAOXIN_RUN_LOG 覆盖；
-./run.sh stop 会先把 docker logs --timestamps 追加进去再删容器。
-run.log 超过 RUN_LOG_MAX_BYTES（默认 20 MiB）只保留最近一半，不会无限增长。
+  ./run.sh stop 会先把 docker logs --timestamps 追加进去再删容器。
+  run.log 超过 RUN_LOG_MAX_BYTES（默认 20 MiB）只保留最近一半，不会无限增长。
 * 长驻模式（all / serve）+ 后台启动默认带 --restart unless-stopped：
-进程意外退出由 Docker 拉起；启动自检会读 RestartCount，>0 时告警崩溃循环。
-同时带 --log-opt max-size=10m --log-opt max-file=3 限制容器 json-file 日志；
-daemon 使用其它日志驱动时设 DOCKER_LOG_LIMIT=0 并自行配置轮转。
+  进程意外退出由 Docker 拉起；STARTUP_CHECK_SECONDS 秒退自检会读
+  RestartCount，>0 时告警崩溃循环。同时带 --log-opt max-size=10m
+  --log-opt max-file=3 限制容器 json-file 日志；daemon 使用其它日志驱动时
+  设 DOCKER_LOG_LIMIT=0 并自行配置轮转。
 * smoke / verify / shell 未显式设置 DETACH 时自动保持前台，也不加重启策略，
-跑完即止。
-* run.sh 一律带 --user $(id -u):$(id -g)、-e TZ=Asia/Shanghai，避免 output/
-出现 root 属主；离线 tar 的 config.User 是 0:0，会被 --user 覆盖，不需改归档。
+  跑完即止。
+
+运行时机制五件套（变量 → DOCKER_ARGS 公共段落位 → 启动回显 → 目的与冲突 →
+文档与验证），公共段对后台 / 前台 / 一次性任务一律生效：
+
+(1) 非 root：变量 HOST_UID="$(id -u)"、HOST_GID="$(id -g)"；公共段
+    --user "${HOST_UID}:${HOST_GID}"；回显「用户 : …（非 root，与当前终端一致）」。
+    目的：避免挂载卷内 output/ 等产物目录出现 root 属主。冲突：离线归档
+    config.User 写死为 0:0，运行时 --user 会覆盖它，属运行时参数不进
+    config，无需改归档；--user 后容器无 root 能力，若挂载目录属主不是当前
+    uid/gid 会写不进去（见 Q&A）。
+
+(2) seccomp：变量 SECCOMP_OPT（默认 unconfined）；公共段
+    --security-opt seccomp=unconfined；SECCOMP_OPT=0 关闭（不加该参数，
+    回落 daemon 默认 profile），SECCOMP_OPT=<值> 换自定义 profile
+    （拼成 --security-opt seccomp=<值>，也可直接写 seccomp=<值> 透传）；
+    回显实际生效值「seccomp : …」。目的：放开系统调用过滤，避免 grpcio /
+    pymilvus 等原生扩展被默认 profile 拦截。冲突与代价：隔离强度低于默认
+    profile，仅在可信内网使用；不写进镜像 config（纯运行时参数）。
+
+(3) 挂卷：变量 PROJECT_ROOT 默认 run.sh 所在目录（可覆盖）；公共段
+    -v "${PROJECT_ROOT}:/app"；回显「挂载 : … -> /app （整个项目）」。
+    目的见第 0、4 节：容器内以宿主机源码为准，挂卷覆盖镜像内同名内容，
+    改代码/脚本无需重建镜像；日志也落在该挂载卷内，容器删掉数据不丢。
+    冲突：镜像 L3 的 /app 源码与 config.WorkingDir 都被挂卷遮蔽，
+    因此离线归档 L3 的源码只作为「不挂卷时也能跑」的兜底。
+
+(4) 端口 / -e TZ：端口遵循「命令行 XIAOXIN_PORT / PORT > 项目 .env >
+    默认 33333」，-p "${PORT_VALUE}:${PORT_VALUE}" 与
+    uvicorn --port "$PORT_VALUE" 用同一个解析值；公共段 -e "TZ=${TZ_VALUE}"
+    默认 Asia/Shanghai、-e "XIAOXIN_PORT=${PORT_VALUE}"；回显「端口 : …」
+    与「时区 : …」。冲突见第 6 节。
+
+绕过 run.sh 的等价命令（必须带齐公共段参数，否则行为与 run.sh 不一致）：
+
+  # 标准镜像，后台长驻
+  docker run -d --name xiaoxin_rag \
+    --user "$(id -u):$(id -g)" --security-opt seccomp=unconfined \
+    -v "$PWD:/app" -w /app \
+    -e PYTHONUNBUFFERED=1 -e PYTHONDONTWRITEBYTECODE=1 \
+    -e TZ=Asia/Shanghai -e XIAOXIN_PORT=33333 \
+    -p 33333:33333 --restart unless-stopped \
+    --log-opt max-size=10m --log-opt max-file=3 \
+    --env-file /etc/xiaoxin/prod.env \
+    xiaoxin_rag:latest \
+    python3 -m uvicorn app.main:app --host 0.0.0.0 --port 33333
+
+  # 离线镜像（scratch 型，PATH 无 python3，必须用绝对路径）
+  docker run -d --name xiaoxin_rag \
+    --user "$(id -u):$(id -g)" --security-opt seccomp=unconfined \
+    -v "$PWD:/app" -w /app \
+    -e PYTHONUNBUFFERED=1 -e PYTHONDONTWRITEBYTECODE=1 \
+    -e TZ=Asia/Shanghai -e XIAOXIN_PORT=33333 \
+    -p 33333:33333 --restart unless-stopped \
+    --log-opt max-size=10m --log-opt max-file=3 \
+    --env-file /etc/xiaoxin/prod.env \
+    xiaoxin_rag:offline \
+    /opt/yb/runtimes/python/3.12/bin/python3.12 -m uvicorn app.main:app \
+      --host 0.0.0.0 --port 33333
+
+  # 前台一次性任务（等价 ./run.sh smoke --list，DETACH=0 自动加 --rm -i）
+  docker run --rm -i --name xiaoxin_rag \
+    --user "$(id -u):$(id -g)" --security-opt seccomp=unconfined \
+    -v "$PWD:/app" -w /app -e TZ=Asia/Shanghai -e XIAOXIN_PORT=33333 \
+    xiaoxin_rag:offline \
+    /opt/yb/runtimes/python/3.12/bin/python3.12 tools/smoke_test.py --list
+
 5. 自行构建 / 导入镜像
 ------------------------
-标准 build 路径（需联网与 Docker daemon）：
+标准 build 路径（需联网与 Docker daemon、可访问 python:3.12-slim 与 PyPI）：
 docker build -t xiaoxin_rag:latest .
 docker save -o xiaoxin_rag_runtime.tar xiaoxin_rag:latest
 # 换机器后：docker load -i xiaoxin_rag_runtime.tar
 镜像内：装 requirements.txt、WORKDIR /app、EXPOSE 33333、健康检查用
 python -c urllib 探测本地 /，非 root 由 run.sh 的 --user 在运行时指定。
+适用场景：有 daemon、能拉基础镜像、能装依赖、需要反复改 Dockerfile  rebuild
+的开发机与 CI。
+
 离线 tar 路径（无镜像仓库 / 无外网 / 要求 load 后不拉基础镜像、不联网装依赖）：
 docker load -i xiaoxin_rag-offline.tar      # 得到 xiaoxin_rag:offline
 IMAGE=xiaoxin_rag:offline ./run.sh
-该归档是 scratch 型三层镜像：L1 精简 Python 3.12 运行时 + 最小系统库 + CA 证书，
-L2 依赖离线展开到 /opt/deps，L3 源码与 Dockerfile/.dockerignore 在 /app；
-config 里 PYTHONPATH=/opt/deps:/app 已固化，HEALTHCHECK 探测本地 /。
+适用场景：离线内网、air-gapped 环境、没有镜像仓库但有 docker daemon 的机器；
+load 后直接 run，不依赖任何外部拉取。
+该归档是 scratch 型三层镜像：L1 精简 Python 3.12 运行时 + 按 ELF 的
+DT_NEEDED 递归闭包展开的最小系统库（/lib/x86_64-linux-gnu，10 个）
++ CA 证书；L2 依赖离线展开到 /opt/deps（49 个 wheel）；L3 源码与构建文件
+到 /app（codeload 包，仅排除含凭据的 .env）。config 里
+PYTHONPATH=/opt/deps:/app、LD_LIBRARY_PATH=/lib/x86_64-linux-gnu 已固化，
+HEALTHCHECK 探测本地 /，User=0:0、Cmd、WorkingDir、ExposedPorts 写死，
+凭据只留 XIAOXIN_CREDENTIALS_PLACEHOLDER 占位说明。
+RPATH / $ORIGIN 相对位置：Python 解释器自带 $ORIGIN/../lib，numpy 的扩展
+带 $ORIGIN/../../numpy.libs；L2 展开时保留了 wheel 内 numpy.libs/ 的相对
+结构，迁到容器内 /opt/deps 后仍可解析；闭包系统库放在 glibc 默认搜索路径
+并由 config.Env 的 LD_LIBRARY_PATH 固化，/lib64/ld-linux-x86-64.so.2 以
+相对软链指向 /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 满足 PT_INTERP。
 两点差异要记住：
   * 镜像 PATH 里没有 python3，run.sh 在 IMAGE 的 tag 含 :offline 时自动把
     PYTHON_BIN 切到 /opt/yb/runtimes/python/3.12/bin/python3.12；也可用
@@ -116,6 +216,7 @@ config 里 PYTHONPATH=/opt/deps:/app 已固化，HEALTHCHECK 探测本地 /。
   * 镜像内没有 /bin/sh 等 shell，shell 模式不适用；要调试可用
     SHELL_BIN=/opt/yb/runtimes/python/3.12/bin/python3.12 ./run.sh shell
     进 Python REPL，或直接靠 docker logs / ./run.sh logs 排查。
+
 6. 端口口径
 ------------
 命令行 XIAOXIN_PORT / PORT > 项目 .env 中的 XIAOXIN_PORT > 默认 33333。
@@ -125,18 +226,20 @@ run.sh 用解析出的同一个值做 -p 映射，同时作为 uvicorn --port �
 注意：README 的「python -m app.main」把 33333 硬编码在 app/main.py 里，
 换端口必须走 ./run.sh（或显式 uvicorn app.main:app --port <PORT>），
 否则会出现 -p 映射与进程监听错配。
-另有一个坑：Dockerfile 的 HEALTHCHECK 与离线 tar 的 config.Healthcheck 都把
+另一个坑：Dockerfile 的 HEALTHCHECK 与离线 tar 的 config.Healthcheck 都把
 127.0.0.1:33333/ 写死，换端口后会误报 unhealthy。可用
 XIAOXIN_PORT=8080 HEALTH_CMD="python3 -c 'import urllib.request;urllib.request.urlopen(\"http://127.0.0.1:8080/\",timeout=4)'" ./run.sh
-把探测命令一并覆盖，或改 Dockerfile 重新 build；服务是否就绪仍以第 7 节的
-/ 探测为准。
+把探测命令一并覆盖（离线镜像需把 python3 换成镜像内 Python 绝对路径），
+或改 Dockerfile 重新 build；服务是否就绪仍以第 7 节的 / 探测为准。
+
 7. serve 模式的进程结构与启动后自检
 --------------------------------------
 容器内只有一个 python 进程：
     python -m uvicorn app.main:app --host 0.0.0.0 --port <PORT>
 lifespan 启动时各创建一次 MinIO / Milvus / Embedding 客户端并挂到 app.state，
 随后做三路健康检查、确保业务桶与业务集合/分区存在；自检失败只记 warning，
-不阻断启动，请用 /health 复核。外部不可达时启动约需 15~40 秒（实测），
+不阻断启动，请用 /health 复核。外部不可达时启动会明显变慢（本机离线实测
+把三路地址指向 127.0.0.1:1 后约 38 秒才就绪），
 STARTUP_CHECK_SECONDS（默认 3）只判容器是否存活 / 是否崩溃循环，不判端口
 就绪；就绪后用下面的 curl 复核。
 启动后自检：
@@ -148,7 +251,9 @@ curl http://localhost:33333/health            # 聚合外部依赖状态，仅�
 （Dockerfile 的 HEALTHCHECK 与离线 tar 的 config.Healthcheck）也用 /。
 **不要用 /health 做存活判定**：它聚合 MinIO / Milvus / Embedding 状态，
 外部不可达时返回 200 degraded 甚至 503，会把「外部依赖没配好」误判成
-「容器没起来」。业务接口一律以 /api/v1 开头，完整字段以 /docs 为准。
+「容器没起来」。业务接口一律以 /api/v1 开头，完整字段以 /docs 为准；
+外部依赖不可达时业务接口返回 500 属预期（本机实测结论）。
+
 8. 常见问题
 ------------
 Q: 端口被占用？      XIAOXIN_PORT=8081 ./run.sh，或改 .env 后重启。
@@ -156,12 +261,28 @@ Q: 启动秒退？        ./run.sh logs，或 less output/run.log；修完 ./run
 后重新 ./run.sh（旧容器日志会自动归档）。
 Q: output/ 权限错误？ 确认宿主机项目目录属主是 $(id -u):$(id -g)；
 NFS / 特殊挂载需显式 chmod。
-Q: 怎么确认非 root？ ./run.sh shell 后执行 id，应输出与宿主机一致的 uid/gid
-（离线 tar 镜像无 shell，请用上一节的 SHELL_BIN 方式）。
+Q: 怎么确认非 root？ ./run.sh shell 后执行 id，应输出与宿主机一致的 uid/gid；
+离线 scratch 镜像无 /bin/sh，替代方式：
+  docker inspect -f '{{.Config.User}} {{.HostConfig.UsernsMode}}' xiaoxin_rag
+  或 SHELL_BIN=/opt/yb/runtimes/python/3.12/bin/python3.12 ./run.sh shell
+  进 REPL 后 import os; print(os.getuid(), os.getgid())。
+Q: 怎么确认 seccomp 实际生效值？ 看 run.sh 启动回显「seccomp : …」，并用
+  docker inspect -f '{{json .HostConfig.SecurityOpt}}' xiaoxin_rag
+  核对；SECCOMP_OPT=0 时应为空数组（回落默认 profile）。
+Q: 怎么确认挂卷与改代码无需重建？
+  docker inspect -f '{{json .Mounts}}' xiaoxin_rag 看 /app 挂载；
+  改宿主机 app/ 下代码后重启服务（或 uvicorn 未开 reload，需重启），
+  镜像无需 rebuild；容器删除后 output/run.log 仍在宿主机。
+Q: 怎么确认端口映射与监听一致？ 看回显「端口 : …」，
+  docker inspect -f '{{json .NetworkSettings.Ports}}' xiaoxin_rag 核对，
+  再 curl http://localhost:<PORT>/ 应返回 200。
+Q: 怎么确认 -e TZ 生效？ docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' xiaoxin_rag
+  | grep '^TZ='；容器日志时间戳按 Asia/Shanghai 显示。
 Q: /health 是 degraded？ 这是外部 MinIO / Milvus / Embedding 不可达或没配，
-不是容器启动失败；/ 与 /docs 能返回 200 就说明服务已起来，补齐第 2 节
-配置后重启容器（.env 只在启动时读一次）。
+  不是容器启动失败；/ 与 /docs 能返回 200 就说明服务已起来，补齐第 2 节
+  配置后重启容器（.env 只在启动时读一次）。
 Q: smoke 报缺 requests？ 标准 build 镜像只装 requirements.txt，需
-pip install -r requirements-dev.txt；离线 tar 已含 requests。
+  pip install -r requirements-dev.txt；离线 tar 已含 requests。
 Q: 离线 tar 的 shell 模式进不去？ 镜像是 scratch 型、没有 /bin/sh；用
-docker logs / ./run.sh logs 排查，或 SHELL_BIN 指向镜像内 Python。
+  docker logs / ./run.sh logs 排查，或 SHELL_BIN 指向镜像内 Python。
+Q: 离线 tar 与标准 build 怎么选？ 见第 5 节两条路径的适用场景。
