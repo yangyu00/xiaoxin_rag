@@ -21,7 +21,6 @@ async def list_files(
         bucket: Optional[str] = Query(None, description="存储桶名称"),
         service: FileService = Depends(get_file_service)
 ):
-    """列出文件"""
     return await service.list_files(prefix=prefix, bucket_name=bucket, recursive=recursive)
 
 
@@ -32,7 +31,6 @@ async def upload_file(
         bucket: Optional[str] = Query(None, description="存储桶名称"),
         service: FileService = Depends(get_file_service)
 ):
-    """上传文件"""
     return await service.upload_file(
         file_data=await file.read(),
         filename=filename or file.filename,
@@ -61,7 +59,6 @@ async def download_file(
         request: FileOperationRequest,
         service: FileService = Depends(get_file_service)
 ):
-    """下载文件"""
     chunk_generator, headers = await service.download_file_stream(
         filename=request.filename, bucket_name=request.bucket
     )
@@ -85,7 +82,6 @@ async def get_file_info(
         request: FileOperationRequest,
         service: FileService = Depends(get_file_service)
 ):
-    """获取文件信息"""
     return await service.get_file_info(filename=request.filename, bucket_name=request.bucket)
 
 
@@ -109,7 +105,6 @@ async def generate_presigned_url(
         request: PresignedURLRequest,
         service: FileService = Depends(get_file_service)
 ):
-    """生成预签名URL"""
     url = await service.generate_presigned_url(
         filename=request.filename,
         expires_seconds=request.expires,

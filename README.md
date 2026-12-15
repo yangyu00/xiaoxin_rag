@@ -23,6 +23,8 @@ app/constants.py     全局常量
 
 业务集合由 `DocumentSchemaManager.get_schema()` 定义，字段依次为 `id`(INT64，主键，`auto_id=False`)、`file_id`(VARCHAR 255)、`file_path`(VARCHAR 500)、`text`(VARCHAR 65535)、`embedding`(FLOAT_VECTOR，`dim=MILVUS_VECTOR_DIMENSION`)、`metadata`(JSON)、`created_at`(INT64)，`enable_dynamic_field=True`；索引为 `embedding` 上的 HNSW/COSINE（`M=16, efConstruction=200`）。Excel 导入以「*标准问题」列为 `text` 与向量化输入，其余列进 `metadata`，「*答案」列改名为 `content`；文件名后缀只允许 `.xlsx` / `.xls`。
 
+标识符与数据契约精度（`app/utils/ids.py`、`app/constants.py`）：`generate_file_id()` 为 `%Y%m%d%H%M%S` 时间戳 + UUID 前八位（如 `20261214103000_a1b2c3d4`），`generate_vector_id()` 为 18 位纯数字（14 位时间戳 + 4 位 UUID 数字，不足随机补齐），`generate_single_file_id()` 带 `single_` 前缀；`QA_FILE_PATH="no file"` 是 QA 插入时 `file_path` 的固定值，Excel 导入时 `file_path` 为 `{MINIO_FILE_PREFIX}/{file_id}/{filename}`。
+
 ## 目录
 
 ```
@@ -31,7 +33,7 @@ xiaoxin_rag/
 ├── tools/
 │   ├── smoke_test.py        接口冒烟测试 CLI
 │   └── samples/             5 个 .xlsx 样例
-├── .env                     当前环境配置（沿用原仓库，含明文凭据，勿提交）
+├── .env                     当前环境配置（含明文凭据，勿提交）
 ├── .env.example             脱敏配置样例
 ├── .gitignore
 ├── requirements.txt
@@ -49,7 +51,7 @@ python -m app.main                 # 端口 33333
 # 或： uvicorn app.main:app --host 0.0.0.0 --port 33333
 ```
 
-容器编排入口：`run.sh` 默认 `all`/`serve`，用 `python3 -m uvicorn app.main:app --host 0.0.0.0 --port <PORT>` 后台启动；`PORT_VALUE` 优先级为命令行 `XIAOXIN_PORT`/`PORT` > 项目 `.env` 中的 `XIAOXIN_PORT` > 默认 33333，同一值用于 `-p` 映射与 `uvicorn --port`。`smoke`/`verify`/`shell` 为一次性模式，公共段一律带 `--user`、`--security-opt`、`-v "${PROJECT_ROOT}:/app"`、`-w /app`、`-e TZ`、`-e XIAOXIN_PORT` 与端口映射。`Dockerfile` 的 `CMD` 与 `HEALTHCHECK` 固定 33333，换端口用 `XIAOXIN_PORT` 与 `HEALTH_CMD` 覆盖。
+容器编排入口：`run.sh` 默认 `all`/`serve`，用 `python3 -m uvicorn app.main:app --host 0.0.0.0 --port <PORT>` 后台启动；`PORT_VALUE` 优先级为命令行 `XIAOXIN_PORT`/`PORT` > 项目 `.env` 中的 `XIAOXIN_PORT` > 默认 33333，同一值用于 `-p` 映射与 `uvicorn --port`。`smoke`/`verify`/`shell` 为一次性模式，公共段一律带 `--user`、`--security-opt`、`-v "${PROJECT_ROOT}:/app"`、`-w /app`、`-e TZ`、`-e XIAOXIN_PORT`；端口映射 `-p` 仅 `all`/`serve` 等长驻模式带（一次性模式 `PORTS` 为空）。`Dockerfile` 的 `CMD` 与 `HEALTHCHECK` 固定 33333，换端口用 `XIAOXIN_PORT` 与 `HEALTH_CMD` 覆盖。
 
 工程基线：`Dockerfile` 基于 `python:3.12-slim`；运行时依赖见 `requirements.txt`（`fastapi`、`uvicorn`、`pydantic`、`pydantic-settings`、`python-multipart`、`pymilvus`、`minio`、`aiohttp`、`backoff`、`pandas`、`openpyxl`、`xlrd`），冒烟测试另需 `requirements-dev.txt` 的 `requests`。容器公共段默认 `-e TZ=Asia/Shanghai`，端口默认 33333，`API_PREFIX` 默认 `/api/v1`。
 
@@ -74,7 +76,7 @@ curl http://localhost:33333/health
 | Embedding | `EMBEDDING_API_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`、`EMBEDDING_API_TIMEOUT`、`EMBEDDING_API_BATCH_SIZE`、`EMBEDDING_MAX_RETRIES` |
 | 运行 | `MAX_UPLOAD_SIZE`、`MAX_CONCURRENT_REQUESTS`、`THREAD_POOL_EXECUTOR_WORKERS`、`APP_TITLE`、`APP_VERSION`、`API_PREFIX` |
 
-未设置且 `.env` 未覆盖时，`app/config.py` 的默认值生效：`APP_TITLE="FastAPI MinIO Milvus Service"`、`APP_VERSION="1.0.0"`、`API_PREFIX="/api/v1"`；`MINIO_ENDPOINT="localhost:9000"`、`MINIO_SECURE=False`、`MINIO_BUCKET_NAME="yybucket"`、`MINIO_REGION=None`、`MINIO_FILE_PREFIX="uploaded_files"`；`MILVUS_URI="http://localhost:19530"`、`MILVUS_COLLECTION_NAMES=["region", "region_test"]`、`MILVUS_PARTITION_NAMES` 为 18 个分区名、`MILVUS_DEFAULT_COLLECTION="region_test"`、`MILVUS_VECTOR_DIMENSION=1024`、`MILVUS_SEARCH_EF=64`、`MILVUS_QUERY_BACKEND="search_hydrate"`；`EMBEDDING_API_TIMEOUT=120`、`EMBEDDING_API_BATCH_SIZE=10`、`EMBEDDING_MODEL="text-embedding-ada-002"`、`EMBEDDING_MAX_RETRIES=3`；`MAX_UPLOAD_SIZE=52428800`、`MAX_CONCURRENT_REQUESTS=10`、`THREAD_POOL_EXECUTOR_WORKERS=10`。凭据类键 `MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`、`EMBEDDING_API_KEY` 的默认值与取值见 `app/config.py` 与部署方注入，不在本文给出明文。
+未设置且 `.env` 未覆盖时，`app/config.py` 的默认值生效：`APP_TITLE="FastAPI MinIO Milvus Service"`、`APP_VERSION="1.0.0"`、`API_PREFIX="/api/v1"`；`MINIO_ENDPOINT="localhost:9000"`、`MINIO_SECURE=False`、`MINIO_BUCKET_NAME="yybucket"`、`MINIO_REGION=None`、`MINIO_FILE_PREFIX="uploaded_files"`；`MILVUS_URI="http://localhost:19530"`、`MILVUS_COLLECTION_NAMES=["region", "region_test"]`、`MILVUS_PARTITION_NAMES` 为 18 个分区名（`region999`、`region531`、`region532`、`region533`、`region534`、`region535`、`region536`、`region537`、`region538`、`region539`、`region530`、`region543`、`region546`、`region631`、`region632`、`region633`、`region634`、`region635`；见 `app/config.py`）、`MILVUS_DEFAULT_COLLECTION="region_test"`、`MILVUS_VECTOR_DIMENSION=1024`、`MILVUS_SEARCH_EF=64`、`MILVUS_QUERY_BACKEND="search_hydrate"`；`EMBEDDING_API_TIMEOUT=120`、`EMBEDDING_API_BATCH_SIZE=10`、`EMBEDDING_MODEL="text-embedding-ada-002"`、`EMBEDDING_MAX_RETRIES=3`；`MAX_UPLOAD_SIZE=52428800`、`MAX_CONCURRENT_REQUESTS=10`、`THREAD_POOL_EXECUTOR_WORKERS=10`。凭据类键 `MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`、`EMBEDDING_API_KEY` 的默认值与取值见 `app/config.py` 与部署方注入，不在本文给出明文。
 
 `MILVUS_QUERY_BACKEND` 以 `Literal["search_hydrate", "direct_query"]` 约束取值，拼错会在启动期报错而不是静默回退。
 
@@ -115,12 +117,12 @@ python tools/smoke_test.py document-delete file_id=<任务ID>
 业务集合索引为 **HNSW + COSINE**（`M=16, efConstruction=200`），查询参数是 `ef` 而非 `nprobe`（后者属于 IVF 族索引，传入会被忽略或触发参数错误）。`app/constants.py` 的 `build_search_params(limit)` 返回 `{"metric_type":"COSINE","params":{"ef": ...}}`，取 `max(MILVUS_SEARCH_EF, limit)` 并夹到上限 `32768`，由 `MILVUS_SEARCH_EF`（默认 64）调节；`semantic_search` 按 `top_k` 构造，回填分支按 `limit=999` 构造，始终保证 `ef >= limit`。调大 `ef` 可提升召回，但延迟大致线性上升，建议压测后再改。
 
 - `similarity_score`：Milvus COSINE 返回的归一化余弦相似度，`[-1,1]`，**越大越相似**。
-- `distance`：`round(1 - similarity_score, 4)`，余弦距离 `[0,2]`，**越小越近**；与 `similarity_score` 互补且两者之和为 1。结果按相似度降序，因此天然也是距离升序。字段名保留，数值语义已修正；下游若曾按「distance 越小越近」做排序或计算，现在与常识一致。
+- `distance`：`round(1 - similarity_score, 4)`，余弦距离 `[0,2]`，**越小越近**；与 `similarity_score` 互补且两者之和为 1。结果按相似度降序，因此天然也是距离升序。
 - `score_threshold`：相似度下限 `[0,1]`，低于该值的结果被过滤；负相似度结果默认仍被过滤，实际返回的 `distance` 一般在 `[0,1]`。
 
 ## 查询后端真机验证与切换
 
-`get_qa_by_ids` 默认走历史实现（`get` + `search` 回填 `metadata`），有 2N 次外部调用与 999 条候选上限。项目提供 `direct_query` 后端，用一次 `query(filter="id in [...]")` 精确取回全部字段；**切换前必须先在目标环境验证 JSON 字段完整性**：
+`get_qa_by_ids` 默认走 `search_hydrate` 后端（`get` + `search` 回填 `metadata`），有 2N 次外部调用与 999 条候选上限。项目提供 `direct_query` 后端，用一次 `query(filter="id in [...]")` 精确取回全部字段；**切换前必须先在目标环境验证 JSON 字段完整性**：
 
 ```bash
 # 临时集合模式：自建同构集合、插入边界 JSON 数据、跑完自动清理
@@ -146,9 +148,9 @@ python tools/verify_query_backend.py --collection region_test --report report.js
 当前实现约束：
 
 - 上传任务状态是**进程内内存**，重启丢失、多实例不共享；`UploadTaskStore` 已把状态封装成可替换对象，接 Redis 只需实现同一组方法。
-- `GET /documents_search` 的 `bucket_name` 仍是 `Form` 参数（历史契约），不传即走默认桶。
-- `/` 返回的 `endpoints` 含历史路径提示，为兼容既有调用方保留，实际路径见上表。
+- `GET /documents_search` 的 `bucket_name` 是 `Form` 参数，不传即走默认桶。
+- `/` 返回的 `endpoints` 含历史路径提示，实际路径见上表。
 - CORS 为 `allow_origins=["*"]` + `allow_credentials=True`，生产环境应限制来源。
 - `delete_file_and_vectors` 采用宽松成功语义：MinIO 侧无匹配对象、Milvus 侧无匹配向量都算对应侧成功。
 - Embedding 单条失败时以**零向量占位**（`get_embeddings_batch` 与输入等长），输入文本超长会截断到 `MAX_EMBEDDING_TEXT_LENGTH=8000` 字符。
-- `get_qa_by_ids` 默认仍保留 `search` 回填 `metadata` 的绕法（见上节），未经真机验证不要切换 `MILVUS_QUERY_BACKEND`。
+- 未经真机验证不要切换 `MILVUS_QUERY_BACKEND`。

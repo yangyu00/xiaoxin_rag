@@ -14,7 +14,7 @@ run.sh 与 how_to_run.txt 是宿主机侧的运行脚本；挂卷后容器内以
 1. 前置条件
 ------------
 - 已安装 Docker，当前终端用户能执行 docker；Linux / glibc x86_64
-  （python:3.12-slim 为 glibc，Alpine musl 不适用）
+  （python:3.12-slim 为 glibc）
 - 镜像已存在：按第 5 节 build（xiaoxin_rag:latest）
 - 镜像内已装 requirements.txt 全部运行时依赖（fastapi / uvicorn / pymilvus /
   minio / aiohttp / pandas / openpyxl / xlrd 等）
@@ -204,7 +204,7 @@ STARTUP_CHECK_SECONDS（默认 3）只判容器是否存活 / 是否崩溃循环
 启动后自检：
 curl http://localhost:33333/
 curl http://localhost:33333/docs
-curl http://localhost:33333/openapi.json      # 29 个路径（含 / 与 /health）
+curl http://localhost:33333/openapi.json      # 31 个路径（含 / 与 /health）
 curl http://localhost:33333/health            # 聚合外部依赖状态，仅作复核
 / 是纯本地端点，不依赖任何外部服务，200 即代表服务已就绪；健康检查
 （Dockerfile 的 HEALTHCHECK 与离线 tar 的 config.Healthcheck）也用 /。

@@ -13,7 +13,7 @@
 
 两种模式：
     1) 临时集合模式（默认，推荐）：自建与生产同构的集合、插入含边界值的 JSON
-       metadata，跑完对比 get / query / search 三种取数，最后删除临时集合。
+       metadata，跑完对比 get / query / 生产网关（MilvusGateway.query_by_filter）三种取数，最后删除临时集合。
     2) 只读模式（--collection NAME）：不写入任何数据，从既有集合抽样 id，
        对比 get 与 query 返回的 metadata 是否一致且非空。
 
@@ -139,7 +139,7 @@ async def build_temp_collection(client, name: str, dim: int, rows: int) -> None:
     try:
         await client.create_collection(collection_name=name, schema=schema, index_params=index_params)
     except Exception as e:
-        # 部分形态（如 Milvus Lite / 旧版组合）不支持异步等待建索引的 RPC；
+        # 部分形态不支持异步等待建索引的 RPC；
         # 注意集合此刻可能已建成功，只是索引等待失败，不能盲目重建。
         print(f"  (带 index_params 建集合失败，降级处理: {type(e).__name__}: {str(e)[:120]})")
         if not await client.has_collection(collection_name=name):
@@ -178,7 +178,7 @@ async def verify_temp(client, gateway, args, report: Dict[str, Any]) -> None:
     await build_temp_collection(client, name, args.dim, args.rows)
     all_ids = list(range(1, args.rows + 1))
 
-    # 1) 演示旧方案的 999 候选上限：用第 1 行的向量搜，limit=999
+    # 1) 演示 999 候选上限：用第 1 行的向量搜，limit=999
     from app.constants import build_search_params
     missing_by_search: List[int] = []
     try:

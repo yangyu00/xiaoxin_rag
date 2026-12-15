@@ -48,14 +48,12 @@ class DeleteRequest(BaseModel):
 
 
 class QueryByIdsRequest(BaseModel):
-    """查询请求模型"""
     ids: List[str] = Field(..., min_length=1, description="要查询的向量 ID 列表")
     collection_name: Optional[str] = Field(None, description="集合名称，默认为 'region'")
     region_num: Optional[str] = Field(None, description="区域编号，用于指定分区")
 
 
 class SearchRequest(BaseModel):
-    """搜索请求模型"""
     query: str = Field(..., description="搜索查询文本")
     top_k: Optional[int] = Field(10, ge=1, le=100, description="返回结果数量")
     score_threshold: Optional[float] = Field(0.0, ge=0.0, le=1.0,
@@ -65,7 +63,6 @@ class SearchRequest(BaseModel):
 
 
 class SearchResultItem(BaseModel):
-    """搜索结果项"""
     id: str = Field(..., description="向量ID")
     file_id: str = Field(..., description="文件ID")
     file_path: str = Field(..., description="文件路径")
@@ -78,7 +75,6 @@ class SearchResultItem(BaseModel):
 
 
 class SearchResponseData(BaseModel):
-    """搜索响应数据结构"""
     query: str
     results: List[SearchResultItem]
     total: int

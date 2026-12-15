@@ -165,7 +165,6 @@ class VectorService:
             results = await self.milvus.query_by_ids(
                 collection_name=collection, ids=ids, partition_name=partition
             )
-            # pymilvus 的 get 不返回 JSON 字段完整内容，用 search 回填 metadata
             await self._hydrate_metadata(results, collection)
             return results
         except Exception as e:

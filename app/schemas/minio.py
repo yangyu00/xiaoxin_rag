@@ -7,7 +7,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class BucketInfo(BaseModel):
-    """存储桶信息模型"""
     model_config = ConfigDict(from_attributes=True)
 
     name: str
@@ -15,7 +14,6 @@ class BucketInfo(BaseModel):
 
 
 class FileInfo(BaseModel):
-    """文件信息模型"""
     model_config = ConfigDict(from_attributes=True)
 
     name: str
@@ -28,7 +26,6 @@ class FileInfo(BaseModel):
 
 
 class UploadResult(BaseModel):
-    """上传结果模型"""
     model_config = ConfigDict(from_attributes=True)
 
     filename: str
@@ -52,7 +49,6 @@ class PresignedURLRequest(FileOperationRequest):
 
 
 class PresignedURL(BaseModel):
-    """预签名URL模型"""
     model_config = ConfigDict(from_attributes=True)
 
     filename: str

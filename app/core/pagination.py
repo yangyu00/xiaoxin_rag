@@ -29,7 +29,7 @@ def _warmup(collection_names: List[str]) -> None:
             Collection(name).load()
             logger.info("Pagination backend warmed up collection '%s'", name)
         except Exception as e:
-            # 自检失败不阻断启动，与 lifespan 的宽松初始化保持一致
+            # 自检失败不阻断启动
             logger.warning("Could not load collection '%s' during warmup: %s", name, e)
 
 

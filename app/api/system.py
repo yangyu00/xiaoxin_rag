@@ -20,7 +20,6 @@ async def health_check(
         milvus_client=Depends(get_milvus),
         embedding_api=Depends(get_embedding),
 ):
-    """健康检查端点"""
     try:
         checks = await asyncio.gather(
             minio_client.health_check(),
@@ -28,7 +27,7 @@ async def health_check(
             embedding_api.health_check(),
             return_exceptions=True,
         )
-        # 任一探针自身抛错时沿用原来的 503 分支，保持外部契约不变
+        # 任一探针自身抛错时返回 503，保持外部契约不变
         for result in checks:
             if isinstance(result, BaseException):
                 raise result
@@ -52,7 +51,7 @@ async def health_check(
 
 @router.get("/")
 async def root():
-    # endpoints 中的历史路径为兼容既有调用方保留，实际业务路由见 api/router.py
+    # endpoints 中的路径提示，实际业务路由见 api/router.py
     return {
         "service": settings.APP_TITLE,
         "version": settings.APP_VERSION,

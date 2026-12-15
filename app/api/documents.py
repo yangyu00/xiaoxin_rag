@@ -85,7 +85,6 @@ async def excel_upload(
 
 @router.get("/status/{file_id}", response_model=TaskStatusResponse)
 async def get_task_status(file_id: str, store: UploadTaskStore = Depends(get_task_store)):
-    """查询特定文件的处理状态"""
     task = store.get(file_id)
     return TaskStatusResponse(
         file_id=file_id,
@@ -100,7 +99,6 @@ async def get_task_status(file_id: str, store: UploadTaskStore = Depends(get_tas
 @router.get("/tasks")
 async def list_tasks(limit: int = 20, skip: int = 0,
                      store: UploadTaskStore = Depends(get_task_store)):
-    """列出最近的上传任务"""
     return store.list(limit=limit, skip=skip)
 
 

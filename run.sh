@@ -5,7 +5,7 @@
 #
 # 运行时机制五件套（变量 → DOCKER_ARGS 公共段落位 → 启动回显 → 目的与冲突 → 文档与验证）：
 #   --user / --security-opt / -v / -w / -e TZ / -p 一律放在公共段，
-#   后台、前台、一次性任务（smoke/verify/shell）都生效；how_to_run.txt 第 4/5/8 节
+#   后台、前台、一次性任务（smoke/verify/shell）都生效；how_to_run.txt 第 3/4/8 节
 #   给出对应说明、绕过 run.sh 的等价命令与 Q&A 验证方式。
 set -euo pipefail
 
