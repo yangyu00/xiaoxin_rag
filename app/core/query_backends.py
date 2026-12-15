@@ -103,10 +103,12 @@ class DirectQueryBackend:
 
 
 class SearchHydrateBackend:
-    """get 不返回完整 JSON 字段的历史兼容方案：get + embedding + search 回填 metadata。
+    """get 返回不了完整 JSON 字段时的兼容方案：get + 按需 search 回填 metadata。
 
-    依赖 Embedding 服务；search 候选上限由 ``MILVUS_HYDRATE_SEARCH_LIMIT`` 控制，
-    超出上限的记录会静默漏回填。真机验证通过后应切到 DirectQueryBackend。
+    大部分 Milvus / pymilvus 组合上 ``get`` 能直接读回 JSON 列，此时本后端退化为
+    一次 get，零次 Embedding 调用、零次 search。只有 ``metadata`` 为空的行才按
+    ``text`` 分组做 embedding + search 回填；候选上限由
+    ``MILVUS_HYDRATE_SEARCH_LIMIT`` 控制，超出上限的记录可能漏回填。
     """
 
     def __init__(self, milvus: MilvusGateway, embedding: EmbeddingClient):
@@ -137,11 +139,24 @@ class SearchHydrateBackend:
         return _json_field(hit.get("metadata")) or _json_field(entity.get("metadata")) or {}
 
     async def _hydrate_metadata(self, results: List[Dict[str, Any]], collection: str) -> None:
+        # get 已返回完整 JSON 的行无需任何外部调用；只对缺失行兜底
+        pending = [r for r in results if not _json_field(r.get("metadata"))]
+        if not pending:
+            return
+        by_text: Dict[str, List[Dict[str, Any]]] = {}
+        for result in pending:
+            text = result.get("text")
+            if text:
+                by_text.setdefault(text, []).append(result)
+        if not by_text:
+            return
+        logger.info(
+            "get returned null metadata for %s/%s rows in '%s'; "
+            "hydrating %s distinct texts via search",
+            len(pending), len(results), collection, len(by_text),
+        )
         # ef 必须 >= limit，否则候选池不足会让目标 id 漏出命中列表、metadata 回填为空
         limit = settings.MILVUS_HYDRATE_SEARCH_LIMIT
-        by_text: Dict[str, List[Dict[str, Any]]] = {}
-        for result in results:
-            by_text.setdefault(result["text"], []).append(result)
 
         for text, group in by_text.items():
             try:
@@ -163,7 +178,7 @@ class SearchHydrateBackend:
             }
             for result in group:
                 hit_metadata = metadata_by_id.get(str(result["id"]))
-                if hit_metadata is not None:
+                if hit_metadata:
                     result["metadata"] = hit_metadata
 
 

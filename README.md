@@ -81,7 +81,7 @@ curl http://localhost:33333/health
 
 未设置且 `.env` 未覆盖时，`app/config.py` 的默认值生效：`APP_TITLE="FastAPI MinIO Milvus Service"`、`APP_VERSION="1.0.0"`、`API_PREFIX="/api/v1"`；`MINIO_ENDPOINT="localhost:9000"`、`MINIO_SECURE=False`、`MINIO_BUCKET_NAME="yybucket"`、`MINIO_REGION=None`、`MINIO_FILE_PREFIX="uploaded_files"`、`MINIO_DOWNLOAD_CHUNK_SIZE=262144`、`MINIO_UPLOAD_CONCURRENCY=10`；`MILVUS_URI="http://localhost:19530"`、`MILVUS_COLLECTION_NAMES=["region", "region_test"]`、`MILVUS_PARTITION_NAMES` 为 18 个分区名（`region999`、`region531`、`region532`、`region533`、`region534`、`region535`、`region536`、`region537`、`region538`、`region539`、`region530`、`region543`、`region546`、`region631`、`region632`、`region633`、`region634`、`region635`；见 `app/config.py`）、`MILVUS_DEFAULT_COLLECTION="region_test"`、`MILVUS_VECTOR_DIMENSION=1024`、`MILVUS_SEARCH_EF=64`、`MILVUS_QUERY_BACKEND="search_hydrate"`、`MILVUS_HYDRATE_SEARCH_LIMIT=999`；`EMBEDDING_API_TIMEOUT=120`、`EMBEDDING_API_BATCH_SIZE=10`、`EMBEDDING_MODEL="text-embedding-ada-002"`、`EMBEDDING_MAX_RETRIES=3`、`EMBEDDING_RETRY_MAX_TIME=120`、`EMBEDDING_INSERT_CHUNK_SIZE=200`；`MAX_UPLOAD_SIZE=52428800`、`MAX_CONCURRENT_REQUESTS=10`、`THREAD_POOL_EXECUTOR_WORKERS=10`、`TASK_STORE_MAX_SIZE=1000`。凭据类键 `MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`、`EMBEDDING_API_KEY` 的默认值与取值见 `app/config.py` 与部署方注入，不在本文给出明文。
 
-`MILVUS_QUERY_BACKEND` 以 `Literal["search_hydrate", "direct_query"]` 约束取值，拼错会在启动期报错而不是静默回退。
+`MILVUS_QUERY_BACKEND` 以 `Literal["search_hydrate", "direct_query"]` 约束取值，拼错会在启动期报错而不是静默回退。**部署侧的决定请写进 `.env` 或 `docker run -e`，不要改 `app/config.py` 的代码默认值**：后者只是没人注入时的兜底，直接改它会让"默认值"与实际部署耦合，别人按默认值推断线上行为就会出错。改完必须重启（`.env` 只在进程启动时读一次）。
 
 > 仓库自带的 `.env` 含内网地址与开发用明文口令，部署前请替换并改用密钥管理，避免入库。
 
@@ -125,7 +125,7 @@ python tools/smoke_test.py document-delete file_id=<任务ID>
 
 ## 查询后端真机验证与切换
 
-`get_qa_by_ids` 默认走 `SearchHydrateBackend`（`get` + `search` 回填 `metadata`），有 1 次 get + N 次 embedding + N 次 search 的调用，且受 `MILVUS_HYDRATE_SEARCH_LIMIT` 候选上限约束。项目提供 `DirectQueryBackend`，用一次 `query(filter="id in [...]")` 精确取回全部字段；两套实现与选择工厂都在 `app/core/query_backends.py`，业务层无分支。
+`SearchHydrateBackend` 是条件化的：`get` 已返回完整 JSON 时**退化为一次 get**，零次 Embedding 调用、零次 search；只有 `metadata` 为空的行才按 `text` 分组做 embedding + search 回填（受 `MILVUS_HYDRATE_SEARCH_LIMIT` 候选上限约束，同 text 只搜一次）。项目另提供 `DirectQueryBackend`，用一次 `query(filter="id in [...]")` 精确取回全部字段；两套实现与选择工厂都在 `app/core/query_backends.py`，业务层无分支。
 
 > **切换的硬性前置：必须对目标集合跑只读模式，只看临时集合模式的结论会误判。**
 > 临时集合模式验证的是「刚写入的新集合」，不能外推到既有业务集合：历史数据（开启动态字段、已 seal/compact 的 segment、含中文键/长文本的 JSON）上，`query` 可能把 `metadata` 返回成 `null`，而 `get` / `search` 正常。此时接口其余字段都正常，只有 `metadata` 静默变空。结论只对「所连的 Milvus + pymilvus 组合 **以及** 被验证的那张集合/数据」有效。
@@ -135,10 +135,17 @@ python tools/smoke_test.py document-delete file_id=<任务ID>
 #   仅证明客户端/服务端组合可行，退出码 0 不代表可切换
 python tools/verify_query_backend.py --uri http://<milvus-host>:19530 --report report.json
 
-# 步骤 2（必须）：只读模式，对每一个要用的集合复验，不写入任何数据
+# 步骤 2（必须）：只读复验，对每一个要用的集合执行，不写入任何数据
+#   默认按 id 数值区间分 4 层抽样（id 为时间戳编码，分层即覆盖不同写入批次）
 python tools/verify_query_backend.py --uri http://<milvus-host>:19530 \
-    --collection region_test --report readonly.json
+    --collection region_test --sample-limit 40 --report readonly.json
+
+# 对已知出问题的 id 做定向复验（跳过抽样）
+python tools/verify_query_backend.py --uri http://<milvus-host>:19530 \
+    --collection region_test --ids 202606051838119546 --report spot.json
 ```
+
+只读模式取样参数：`--ids`（逗号分隔，定向复验，须配合 `--collection`）、`--sample-limit`（默认 20，分层时各层合计约为此值）、`--strata`（默认 4，按 id 数值区间分层；`0`/`1` 关闭分层退回单批次抽样）、`--probe-limit`（默认 200，分层前估计 id 范围）。不用异步客户端不支持的 `offset`，分层只用标准 filter 表达式；任一层失败会记入 `report["strata_errors"]` 并降级，报告还会写明 `target_source`（`explicit_ids` / `stratified_sample` / `plain_sample`）与 `strata` 各层区间。**`switch_ready` 只代表取样覆盖到的行通过，不是全表每一行的保证**，`--ids` 定向复验后建议再跑一次分层抽样扩大覆盖面。
 
 脚本对比 `get`、`query`、生产 `DirectQueryBackend` 三种取数，并演示 `search limit=MILVUS_HYDRATE_SEARCH_LIMIT` 会漏掉哪些 id（临时集合默认插入 `limit+6` 行，且按生产 Schema 开启动态字段、metadata 含中文键与长文本）。只读模式会把 `query` 返回 `null metadata` 的 id 写进 `report["query_null_metadata_ids"]` 并判为未通过。退出码 `0` = 验证通过、`2` = 未通过、`1` = 环境不可用无法下结论；报告的 `switch_ready` 只有只读模式通过才为 `true`。本地 `.db` 形式的 Milvus Lite 仅适合脚本自检（需 `pip install milvus-lite`），不支持分区、索引能力有限，不能作为切换依据。
 
@@ -148,8 +155,8 @@ python tools/verify_query_backend.py --uri http://<milvus-host>:19530 \
 
 | | `SearchHydrateBackend`（默认） | `DirectQueryBackend` |
 | --- | --- | --- |
-| 请求数 | 1 次 get + N 次 embedding + N 次 search | 1 次 query；出现 null metadata 时仅缺失行走兜底 |
-| 依赖 | Milvus + Embedding 服务 | 仅 Milvus（兜底路径需要 Embedding 服务） |
+| 请求数 | 完整时 1 次 get；仅缺失行按 text 分组做 N 次 embedding + N 次 search | 1 次 query；出现 null metadata 时仅缺失行走兜底（一次 get） |
+| 依赖 | 完整时仅 Milvus；缺失行才需要 Embedding 服务 | 仅 Milvus（兜底路径需要 Embedding 服务） |
 | 结果上限 | search `limit=MILVUS_HYDRATE_SEARCH_LIMIT`（默认 999），超出会静默漏 metadata | 无此上限 |
 | 分区 | 回填 search 未限定分区 | 按 `region_num` 精确限定 |
 

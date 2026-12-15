@@ -18,21 +18,28 @@
        插入含边界值的 JSON metadata，对比 get / query / 生产后端三种取数，最后删除临时集合。
        仅证明客户端/服务端组合可行，切换前仍需 --collection 复验。
     2) 只读模式（--collection NAME，切换的硬性前置）：不写入任何数据，
-       从既有集合抽样 id，对比 get 与 query 返回的 metadata 是否一致且非空。
+       对比 get 与 query 返回的 metadata 是否一致且非空。默认按 id 数值区间
+       分层抽样（--strata 4 层，覆盖不同写入批次/segment）；--ids 可指定确切
+       id 做定向复验，--sample-limit 控制各层合计条数。
 
 退出码：0 = direct_query 验证通过；2 = 未通过（保持 search_hydrate）；
         1 = 连接/前置条件失败，无法得出结论。
 
 示例：
     python tools/verify_query_backend.py --uri http://localhost:19530
-    # 切换前必须对目标集合做只读复验
-    python tools/verify_query_backend.py --collection region_test --report report.json
+    # 切换前必须对目标集合做只读复验（分层抽样）
+    python tools/verify_query_backend.py --uri http://localhost:19530 \
+        --collection region_test --sample-limit 40 --report readonly.json
+    # 对已知出问题的 id 做定向复验
+    python tools/verify_query_backend.py --uri http://localhost:19530 \
+        --collection region_test --ids 202606051838119546 --report spot.json
 """
 
 import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import sys
 from typing import Any, Dict, List
@@ -56,6 +63,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--rows", type=int, default=settings.MILVUS_HYDRATE_SEARCH_LIMIT + 6,
                    help="临时集合插入行数；需 > MILVUS_HYDRATE_SEARCH_LIMIT 才能演示旧方案候选上限")
     p.add_argument("--partition", default=None, help="可选：额外验证分区限定查询")
+    p.add_argument("--ids", default=None,
+                   help="只读模式定向复验：逗号分隔的 id 列表，跳过抽样（须配合 --collection）")
+    p.add_argument("--sample-limit", type=int, default=20,
+                   help="只读模式抽样条数（默认 20；分层抽样时各层合计约为此值）")
+    p.add_argument("--strata", type=int, default=4,
+                   help="按 id 数值区间分层抽样的层数，覆盖不同写入批次/segment；0 或 1 = 关闭分层")
+    p.add_argument("--probe-limit", type=int, default=200,
+                   help="分层前用于估计 id 数值范围的探针条数")
     p.add_argument("--report", default=None, help="把结构化结论写入 JSON 文件")
     return p.parse_args()
 
@@ -94,6 +109,91 @@ def _row_meta(i: int) -> Dict[str, Any]:
 def _vector(i: int, dim: int) -> List[float]:
     """one-hot 向量：同余行相似度为 1，其余为 0，便于稳定复现候选上限截断。"""
     return [1.0 if j == i % dim else 0.0 for j in range(dim)]
+
+
+def _parse_explicit_ids(raw: str) -> List[int]:
+    """解析 --ids，去重保序；非法值直接报错，不静默丢弃。"""
+    ids: List[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        value = int(part)  # ValueError 由 main() 统一转成退出码 1
+        if value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValueError("--ids 未提供任何有效 id")
+    return ids
+
+
+def _dedup(ids: List[int]) -> List[int]:
+    return list(dict.fromkeys(ids))
+
+
+async def _stratified_sample(client, name: str, args, report: Dict[str, Any]) -> List[int]:
+    """按 id 数值区间分层抽样：id 是时间戳编码，区间等价于覆盖不同写入批次。
+
+    不依赖异步客户端不支持的 offset，只使用标准 filter 表达式；任一层失败
+    都会记录并降级，不影响其余层的结论。
+    """
+    probe = await client.query(
+        collection_name=name, filter="", output_fields=["id"], limit=args.probe_limit,
+    )
+    bounds = _dedup([int(r["id"]) for r in probe if "id" in r])
+    report["probe_ids"] = len(bounds)
+    if len(bounds) < 2 or bounds[0] == bounds[-1]:
+        report["strata"] = []
+        return bounds[:args.sample_limit]
+
+    lo, hi = min(bounds), max(bounds)
+    edges = [lo + round((hi - lo) * i / args.strata) for i in range(args.strata + 1)]
+    edges[-1] = hi
+    per_stratum = max(1, math.ceil(args.sample_limit / args.strata))
+    ids: List[int] = []
+    strata_info: List[Dict[str, Any]] = []
+    for i in range(args.strata):
+        left, right = edges[i], edges[i + 1]
+        expr = f"id >= {left} and id <= {right}"
+        try:
+            rows = await client.query(
+                collection_name=name, filter=expr, output_fields=["id"], limit=per_stratum,
+            )
+        except Exception as e:
+            report.setdefault("strata_errors", []).append(
+                f"[{left},{right}]: {type(e).__name__}: {e}")
+            continue
+        got = [int(r["id"]) for r in rows if "id" in r]
+        ids.extend(got)
+        strata_info.append({"range": [left, right], "sampled": len(got)})
+    report["strata"] = strata_info
+    result = _dedup(ids)
+    if not result:
+        report.setdefault("strata_errors", []).append("all strata empty; falling back to probe")
+        return bounds[:args.sample_limit]
+    return result
+
+
+async def _collect_target_ids(client, name: str, args, report: Dict[str, Any]) -> List[int]:
+    """只读模式的取样入口：显式 --ids > 分层抽样 > 单批次抽样。"""
+    if args.ids:
+        ids = _parse_explicit_ids(args.ids)
+        report["target_source"] = "explicit_ids"
+        print(f"  定向复验 {len(ids)} 个 id（--ids，跳过抽样）")
+        return ids
+    if args.strata > 1:
+        ids = await _stratified_sample(client, name, args, report)
+        report["target_source"] = "stratified_sample"
+        if report.get("strata"):
+            print(f"  分层抽样 {args.strata} 层，共 {len(ids)} 个 id"
+                  f"（探针 {report.get('probe_ids', 0)} 条）")
+        else:
+            print(f"  分层抽样退化为单批次抽样，共 {len(ids)} 个 id")
+        return ids
+    sample = await client.query(
+        collection_name=name, filter="", output_fields=["id"], limit=args.sample_limit,
+    )
+    report["target_source"] = "plain_sample"
+    return _dedup([int(r["id"]) for r in sample if "id" in r])
 
 
 def _check_rows(rows: List[Dict[str, Any]], expected: Dict[int, Dict[str, Any]],
@@ -273,12 +373,9 @@ async def verify_partition(client, backend, args, report: Dict[str, Any], collec
 async def verify_readonly(client, backend, args, report: Dict[str, Any]) -> None:
     """只读模式：抽样既有集合的 id，对比 get 与 query 的 metadata 是否一致且非空。"""
     name = args.collection
-    sample = await client.query(
-        collection_name=name, filter="", output_fields=["id", "metadata"], limit=20,
-    )
-    if not sample:
-        raise RuntimeError(f"集合 {name} 抽样为空，无法判断；请改用临时集合模式")
-    ids = [int(r["id"]) for r in sample]
+    ids = await _collect_target_ids(client, name, args, report)
+    if not ids:
+        raise RuntimeError(f"集合 {name} 取样为空，无法判断；请改用 --ids 或临时集合模式")
     report["target_ids"] = ids
 
     get_rows = await client.get(collection_name=name, ids=ids, output_fields=OUTPUT_FIELDS)
@@ -315,8 +412,8 @@ async def verify_readonly(client, backend, args, report: Dict[str, Any]) -> None
     report["gateway_ok"] = prod_ok
     report["get_query_metadata_agree"] = agree
     report["direct_query_ok"] = query_ok and prod_ok and (agree or not get_ok)
-    print(f"  抽样 {len(ids)} 条：get 可用={get_ok}，query 可用={query_ok}，"
-          f"生产网关可用={prod_ok}，两者 metadata 一致={agree}")
+    print(f"  取样 {len(ids)} 条（{report['target_source']}）：get 可用={get_ok}，"
+          f"query 可用={query_ok}，生产网关可用={prod_ok}，两者 metadata 一致={agree}")
     if report["query_null_metadata_count"]:
         print(f"  ⚠ query 有 {report['query_null_metadata_count']} 条返回 null metadata"
               f"（样例 id: {report['query_null_metadata_ids'][:5]}）——"
@@ -328,6 +425,8 @@ async def run(args: argparse.Namespace) -> int:
 
     # pymilvus 在 import 时会重设自己的 logger 级别，需在导入之后压制
     logging.getLogger("pymilvus").setLevel(logging.CRITICAL)
+    if args.ids and not args.collection:
+        raise ValueError("--ids 需要同时指定 --collection，才能定位目标集合")
     settings.MILVUS_URI = args.uri
     gateway = MilvusGateway()
     client = gateway  # MilvusGateway 继承 AsyncMilvusClient，可直接调用 SDK 方法
@@ -364,7 +463,8 @@ async def run(args: argparse.Namespace) -> int:
         report["recommended_backend"] = "direct_query" if ok else "search_hydrate"
         report["switch_ready"] = bool(ok and args.collection)
         print("\n结论：")
-        print(f"  验证模式: {report['mode']}（集合: {report['collection']}）")
+        print(f"  验证模式: {report['mode']}（集合: {report['collection']}"
+              f"，取样: {report.get('target_source', 'temp_collection')}）")
         print(f"  get 完整取回 JSON：{'是' if report.get('get_ok') else '否'}")
         print(f"  query(filter=id in [...]) 完整取回 JSON（含生产后端）：{'是' if ok else '否'}")
         if ok and args.collection is None:
@@ -377,6 +477,10 @@ async def run(args: argparse.Namespace) -> int:
         elif ok:
             print("  => 目标集合只读复验通过，可设置 MILVUS_QUERY_BACKEND=direct_query；"
                   "确认稳定后再删除 SearchHydrateBackend 与 fallback 分支。")
+            if report.get("target_source") == "explicit_ids":
+                print("    ⚠ --ids 只覆盖指定 id，建议再跑一次分层抽样扩大覆盖面：")
+                print(f"       python tools/verify_query_backend.py --uri {args.uri} "
+                      f"--collection {args.collection} --sample-limit 40")
         else:
             print("  => 保持 MILVUS_QUERY_BACKEND=search_hydrate（当前默认值）；"
                   "不要切换，先核对 Milvus / pymilvus 版本与集合数据形态。")

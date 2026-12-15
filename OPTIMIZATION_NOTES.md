@@ -68,6 +68,19 @@
    - README 把「对目标集合跑只读模式」写成切换的硬性前置。
 4. 验证（沙盒 mock，不连外部服务）：模拟「get 正常、query 返回 null metadata」的集合，`verify_readonly` 判定 `direct_query_ok=false`、退出码 2；无 fallback 时保留 null 供脚本观测，有 fallback 时只补齐缺失行，兜底失败不影响主结果，正常路径零额外往返。
 
+## 追加：条件化 hydrate 与验证覆盖面增强
+
+真机证据收敛：`--collection region_test` 只读模式抽样 20 条 `get_ok/query_ok/gateway_ok=true`、`query_null_metadata_count=0`；对已知 id `202606051838119546` 定向复验（切到 `direct_query` 后）`metadata` 完整、耗时 95ms。结合 `get_query_metadata_agree=true`，说明这套 pymilvus 2.6.5 + Milvus 组合上 `get` 能完整读 JSON，历史「get 反序列化不全」的 bug 不复现；之前那次 `null` 更像切换窗口期的瞬时状态。
+
+**改动**：
+1. `SearchHydrateBackend._hydrate_metadata` 改为条件化：先筛出 `metadata` 为空的行，只对这些行按 `text` 分组做 embedding + search（同 text 一次），且只在拿到有效 metadata 时覆盖；`get` 完整时退化为一次 get，零外部调用，同时摆脱 999 候选上限对正常路径的影响。日志从 warning 降为 info。
+2. `tools/verify_query_backend.py` 只读模式新增 `--ids`（定向复验，跳过抽样，须配合 `--collection`）、`--sample-limit`（默认 20）、`--strata`（默认 4，按 id 数值区间分层抽样，id 为时间戳编码即覆盖不同写入批次）、`--probe-limit`（默认 200，估计范围）。不用异步客户端不支持的 `offset`，分层只用标准 filter 表达式；单层失败记入 `strata_errors` 并降级，全部失败回落到探针样本。报告新增 `target_source`、`strata`、`probe_ids`。`switch_ready` 语义明确为「取样覆盖到的行通过」，`--ids` 通过时结论文案会提示再跑分层抽样扩大覆盖面。
+3. 配置口径理顺：`config.py` 的代码默认值保持 `search_hydrate`（不动，避免破坏线上正在跑的 `direct_query` 部署），README / `.env.example` 明确「部署决定写 `.env` 或 `docker run -e`，不要改代码默认值」，并把切换前置改成只读复验命令。
+
+**验证（沙盒 mock）**：
+- 条件化 hydrate：全部完整 → 1 次 get、0 次 embedding、0 次 search；部分缺失 → 2 个不同 text 各一次回填、完整行不动；无有效 text → 零外部调用；`direct_query` 的 fallback 缺失行通过一次 get 修复、不触发 search。
+- 验证脚本：`--ids` 解析去重/非法值/空值；4 层抽样覆盖 4 个区间共 20 个 id；单层失败、全部失败降级；`_collect_target_ids` 三分支；`--ids` 定向复验在「get 正常 / query null」时仍判不可切换（退出码 2），全正常时 `direct_query_ok=true`；`--ids` 缺 `--collection` 在连接前被拒；新参数解析默认值正确。
+
 ## 后续（第 1 项，仍待真机验证）
 
 对**每一个要用的集合**跑只读模式，退出码 0 且 `switch_ready=true` 后才可设置 `MILVUS_QUERY_BACKEND=direct_query`；确认稳定后可删除 `SearchHydrateBackend`、`MILVUS_HYDRATE_SEARCH_LIMIT`、`build_id_query_backend` 的分支与 fallback、验证脚本，并考虑把 `MilvusGateway` 的继承改为组合式窄接口。

@@ -63,7 +63,8 @@ chmod +x run.sh
 ./run.sh serve                 # 只启动查询 API，后台
 ./run.sh smoke --list          # 列出冒烟测试场景（自动前台）
 ./run.sh smoke vector-search query="宽带无法撤单" top_k=5
-./run.sh verify --collection region_test --report report.json   # 切换 direct_query 前必须做的只读复验
+./run.sh verify --collection region_test --sample-limit 40 --report report.json   # 切换 direct_query 前必须做的只读复验（分层抽样）
+./run.sh verify --collection region_test --ids 202606051838119546             # 对指定 id 定向复验
 ./run.sh shell                 # 进容器 /bin/sh（自动前台）
 ./run.sh logs                  # 跟踪容器日志，不停止容器
 ./run.sh stop                  # 归档日志后停止并删除容器
