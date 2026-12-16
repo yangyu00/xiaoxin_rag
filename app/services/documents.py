@@ -168,7 +168,7 @@ class DocumentService:
     ) -> Dict[str, Any]:
         """归档原始文件 → 惰性解析知识表 → 分块向量化/入库 → 返回结果。
 
-        失败时回滚已归档文件与已写入向量，并抛出异常；不再用 ``success`` 字段表达错误。
+        失败时回滚已归档文件与已写入向量，并抛出异常。
         """
         minio_path = ""
         rows_processed = 0

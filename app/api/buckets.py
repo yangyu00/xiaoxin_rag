@@ -13,17 +13,11 @@ router = APIRouter()
 
 @router.get("/", response_model=List[BucketInfo])
 async def list_buckets(service: BucketService = Depends(get_bucket_service)):
-    """
-    列出所有存储桶
-    """
     return await service.list_buckets()
 
 
 @router.get("/names", response_model=List[str])
 async def get_bucket_names(service: BucketService = Depends(get_bucket_service)):
-    """
-    仅获取所有存储桶名称列表
-    """
     return await service.get_bucket_names()
 
 
@@ -33,9 +27,6 @@ async def create_bucket(
     location: Optional[str] = Query(None, description="存储桶区域"),
     service: BucketService = Depends(get_bucket_service)
 ):
-    """
-    创建存储桶
-    """
     return await service.create_bucket(bucket_name, location)
 
 
@@ -45,9 +36,6 @@ async def delete_bucket(
     force: bool = Query(False, description="强制删除（即使存储桶不为空）"),
     service: BucketService = Depends(get_bucket_service)
 ):
-    """
-    删除存储桶
-    """
     return await service.delete_bucket(bucket_name, force)
 
 
@@ -56,9 +44,6 @@ async def ensure_bucket(
     bucket_name: str,
     service: BucketService = Depends(get_bucket_service)
 ):
-    """
-    确保存储桶存在（不存在则创建）
-    """
     exists = await service.ensure_bucket(bucket_name)
     return {
         "bucket_name": bucket_name,
@@ -72,8 +57,5 @@ async def check_bucket_exists(
     bucket_name: str,
     service: BucketService = Depends(get_bucket_service)
 ):
-    """
-    检查存储桶是否存在
-    """
     exists = await service.bucket_exists(bucket_name)
     return {"bucket_name": bucket_name, "exists": exists}

@@ -203,7 +203,7 @@ XIAOXIN_PORT=8080 HEALTH_CMD="python3 -c 'import urllib.request;urllib.request.u
 lifespan 启动时各创建一次 MinIO / Milvus / Embedding 客户端并挂到 app.state，
 随后做三路健康检查、确保业务桶与业务集合/分区存在；自检失败只记 warning，
 不阻断启动，请用 /health 复核。外部不可达时启动会等待三路健康检查返回
-（顺序执行）；
+（并发执行）；
 STARTUP_CHECK_SECONDS（默认 3）只判容器是否存活 / 是否崩溃循环，不判端口
 就绪；就绪后用下面的 curl 复核。
 启动后自检：

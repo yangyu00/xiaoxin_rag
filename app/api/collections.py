@@ -65,9 +65,6 @@ async def get_collection_or_partition_stats(
                                                                 "gets collection stats."),
         service: CollectionService = Depends(get_collection_service)
 ):
-    """
-    获取集合或特定分区的统计信息。
-    """
     return await service.get_collection_or_partition_stats(
         collection_name=collection_name, partition_name=partition_name
     )
@@ -78,9 +75,6 @@ async def list_partitions(
         collection_name: str,
         service: CollectionService = Depends(get_collection_service)
 ):
-    """
-    列出集合下的所有分区。
-    """
     return await service.list_partitions(collection_name=collection_name)
 
 

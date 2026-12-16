@@ -96,7 +96,7 @@ async def run_excel_upload_task(
 ) -> None:
     """后台任务：执行解析 / 向量化 / 入库，并把结果写回任务状态。
 
-    服务层以异常表达失败，这里集中翻译成 FAILED 状态，不再解析 ``success`` 字段。
+    服务层以异常表达失败，这里集中翻译成 FAILED 状态。
     """
     try:
         store.update(file_id, status=UploadStatusEnum.PROCESSING,

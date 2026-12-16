@@ -23,7 +23,7 @@ app/constants.py     全局常量
 
 业务集合由 `DocumentSchemaManager.get_schema()` 定义，字段依次为 `id`(INT64，主键，`auto_id=False`)、`file_id`(VARCHAR 255)、`file_path`(VARCHAR 500)、`text`(VARCHAR 65535)、`embedding`(FLOAT_VECTOR，`dim=MILVUS_VECTOR_DIMENSION`)、`metadata`(JSON)、`created_at`(INT64)，`enable_dynamic_field=True`；索引为 `embedding` 上的 HNSW/COSINE（`M=16, efConstruction=200`）。Excel 导入以「*标准问题」列为 `text` 与向量化输入，其余列进 `metadata`，「*答案」列改名为 `content`；文件名后缀只允许 `.xlsx` / `.xls`。
 
-标识符与数据契约精度（`app/utils/ids.py`、`app/constants.py`）：`generate_file_id()` 为 `%Y%m%d%H%M%S` 时间戳 + UUID 前八位（如 `20261214103000_a1b2c3d4`），`generate_vector_id()` 为 18 位纯数字（14 位时间戳 + 4 位 UUID 数字，不足随机补齐），`generate_single_file_id()` 带 `single_` 前缀；`QA_FILE_PATH="no file"` 是 QA 插入时 `file_path` 的固定值，Excel 导入时 `file_path` 为 `{MINIO_FILE_PREFIX}/{file_id}/{filename}`。
+标识符与数据契约精度（`app/utils/ids.py`、`app/constants.py`）：`generate_file_id()` 为 `%Y%m%d%H%M%S` 时间戳 + UUID 前八位（如 `20261214103000_a1b2c3d4`），`generate_vector_id()` 为 18 位纯数字（14 位时间戳 + 4 位 UUID 数字，不足随机补齐），`generate_single_file_id()` 带 `single_` 前缀；`QA_FILE_PATH="no file"` 是 QA 插入时 `file_path` 的固定值，Excel 导入时 `file_path` 为 `{MINIO_FILE_PREFIX}/{file_id}/{filename}`。`created_at` 由 `app/utils/ids.py` 的 `current_timestamp_ms()` 生成（`int(datetime.now().timestamp() * 1000)`，毫秒时间戳）。
 
 ## 目录
 
@@ -60,7 +60,7 @@ python -m app.main                 # 端口 33333
 
 外部依赖：MinIO、Milvus（支持 `AsyncMilvusClient`）、一个 OpenAI 兼容 `/v1/embeddings` 服务（输出维度需与 `MILVUS_VECTOR_DIMENSION` 一致）。启动时会自动做三路健康检查、确保业务桶与业务集合/分区存在；自检失败只记 warning，不阻断启动，请用 `/health` 复核。
 
-外部依赖的键名、获取渠道与缺失行为（属外部依赖）：MinIO（`MINIO_ENDPOINT`、`MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`）、Milvus（`MILVUS_URI`）、Embedding 服务（`EMBEDDING_API_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`）由部署方提供，取值不随仓库附带；获取渠道占位：`<内部密钥管理或 docker run -e / --env-file 环境注入>`，责任人占位：`<部署方/运维>`，键名占位见 `.env.example`（`<minio-host>:39000`、`<access-key>` 等）。缺失行为：不设置时回落到 `app/config.py` 默认值，`lifespan` 三路健康检查失败只记 warning、不阻断启动，`/health` 返回 `degraded` 或 503，外部依赖不可达时业务接口返回 500。
+外部依赖的键名、获取渠道与缺失行为（属外部依赖）：MinIO（`MINIO_ENDPOINT`、`MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`）、Milvus（`MILVUS_URI`）、Embedding 服务（`EMBEDDING_API_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_MODEL`）由部署方提供，部署取值不随仓库附带（`EMBEDDING_API_URL`、`EMBEDDING_MODEL` 等键在 `app/config.py` 另有代码默认值，不注入时按默认值运行）；获取渠道占位：`<内部密钥管理或 docker run -e / --env-file 环境注入>`，责任人占位：`<部署方/运维>`，键名占位见 `.env.example`（`<minio-host>:39000`、`<access-key>` 等）。缺失行为：不设置时回落到 `app/config.py` 默认值，`lifespan` 三路健康检查失败只记 warning、不阻断启动，`/health` 返回 `degraded` 或 503，外部依赖不可达时业务接口返回 500。
 
 ```bash
 curl http://localhost:33333/
